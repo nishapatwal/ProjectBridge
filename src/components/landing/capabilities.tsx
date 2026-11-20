@@ -13,19 +13,19 @@ export function LandingCapabilities() {
       icon: Layers,
       title: "Explainable Matching Engine",
       description:
-        "Every match calculates transparent weighting scores across core tech stack proficiency, domain coursework, capacity, and mentor alignment without opaque black boxes.",
+        "Every match calculates transparent weighting scores across core tech stack proficiency, domain relevance, delivery history, availability, and project maturity without opaque black boxes.",
     },
     {
       icon: ShieldCheck,
-      title: "Active Mentor Architecture Governance",
+      title: "Direct Client Evaluation & Transparency",
       description:
-        "Experienced industry tech leads oversee squads, conduct pull request audits, approve system architecture designs, and ensure production standards.",
+        "Clients directly inspect deterministic match scores, five-factor breakdowns, readiness evidence, and critical gaps without bottlenecks.",
     },
     {
       icon: Lock,
       title: "Role-Segregated Multi-Tenant Security",
       description:
-        "Strict database Row Level Security and server-side authorization guarantee clients, students, and mentors access only authorized scopes.",
+        "Strict database Row Level Security and server-side authorization guarantee clients and student squads access only authorized scopes.",
     },
     {
       icon: GitBranch,

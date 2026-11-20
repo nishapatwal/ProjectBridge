@@ -20,8 +20,7 @@ export async function updateSession(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
   const isClientRoute = pathname.startsWith("/client");
   const isStudentRoute = pathname.startsWith("/student");
-  const isMentorRoute = pathname.startsWith("/mentor");
-  const isProtectedRoute = isClientRoute || isStudentRoute || isMentorRoute;
+  const isProtectedRoute = isClientRoute || isStudentRoute;
   const isAuthRoute = pathname === "/login" || pathname === "/signup";
 
   // Check demo session cookie for local demo testing
@@ -44,8 +43,8 @@ export async function updateSession(request: NextRequest) {
       if (isStudentRoute && demoRoleCookie !== "student") {
         return NextResponse.redirect(new URL("/access-denied", request.url));
       }
-      if (isMentorRoute && demoRoleCookie !== "mentor") {
-        return NextResponse.redirect(new URL("/access-denied", request.url));
+      
+
       }
     }
 
@@ -113,7 +112,7 @@ export async function updateSession(request: NextRequest) {
     if (isStudentRoute && userRole !== "student") {
       return NextResponse.redirect(new URL("/access-denied", request.url));
     }
-    if (isMentorRoute && userRole !== "mentor") {
+    // Mentor role no longer supported; removed check
       return NextResponse.redirect(new URL("/access-denied", request.url));
     }
   }

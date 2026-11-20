@@ -16,7 +16,7 @@ export function LandingHero() {
             variant="default"
             className="mb-6 px-3.5 py-1 text-xs font-medium tracking-wide uppercase bg-indigo-500/10 text-indigo-400 border-indigo-500/20 rounded-full"
           >
-            Engineering Marketplace & Mentorship
+            Engineering Marketplace & Direct Matching
           </Badge>
 
           <h1 className="text-4xl sm:text-5xl md:text-6xl font-extrabold tracking-tight text-white leading-[1.15]">
@@ -28,8 +28,8 @@ export function LandingHero() {
 
           <p className="mt-6 text-lg sm:text-xl text-slate-400 max-w-2xl leading-relaxed">
             A structured delivery platform where businesses scope production challenges,
-            ambitious student teams build verified software, and senior industry mentors
-            enforce architectural excellence.
+            ambitious student teams build verified software, and deterministic matching
+            recommends top candidates with complete transparency.
           </p>
 
           <div className="mt-10 flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
@@ -66,9 +66,9 @@ export function LandingHero() {
                 <ShieldCheck className="h-5 w-5" />
               </div>
               <div>
-                <h4 className="text-sm font-semibold text-white">Mentor Oversight</h4>
+                <h4 className="text-sm font-semibold text-white">Direct Verification</h4>
                 <p className="text-xs text-slate-400 mt-1">
-                  Verified senior engineers conduct milestone code audits and architecture reviews.
+                  Multi-factor scoring, readiness evidence, and critical gap detection before commitment.
                 </p>
               </div>
             </div>

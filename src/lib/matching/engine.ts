@@ -1,0 +1,319 @@
+export const SCORING_VERSION = "1.0.0";
+
+export const WEIGHTS = {
+  technology: 25,
+  domain: 25,
+  delivery: 20,
+  availability: 15,
+  maturity: 15,
+} as const;
+
+// Missing data is neither rewarded nor treated as a failure: it gets this reduced
+// score, is flagged as unknown, and lowers the completeness indicator.
+export const UNKNOWN_SCORE = 40;
+
+export const THRESHOLDS = { strong: 75, potential: 55, minCompleteness: 0.6 } as const;
+
+export type CriterionKey = keyof typeof WEIGHTS;
+export type Maturity = "idea" | "prototype" | "functional_mvp" | "tested" | "deployed";
+export type Availability = "available" | "limited" | "unavailable" | "unknown";
+export type IntendedUse = "experiment" | "pilot" | "production" | "unknown";
+export type MatchClass = "strong" | "potential" | "weak" | "needs_more_info" | "critical_gap";
+
+export interface BriefInput {
+  domain: string | null;
+  keywords: string[];
+  requiredTechnologies: string[];
+  preferredTechnologies: string[];
+  deadline: string | null;
+  intendedUse: IntendedUse;
+}
+
+export interface CandidateProject {
+  id: string;
+  title: string;
+  summary: string;
+  domain: string | null;
+  technologies: string[];
+  capabilities: string[];
+  maturity: Maturity;
+  availability: Availability;
+  availableFrom: string | null;
+  completedDeliveries: number | null;
+  deliveryEvidence: boolean;
+}
+
+export interface CriterionResult {
+  key: CriterionKey;
+  score: number;
+  weight: number;
+  known: boolean;
+  evidence: string[];
+  missing: string[];
+  critical: string[];
+}
+
+export interface MatchResult {
+  projectId: string;
+  title: string;
+  score: number;
+  classification: MatchClass;
+  criteria: CriterionResult[];
+  strengths: string[];
+  gaps: string[];
+  unknowns: string[];
+  criticalFlags: string[];
+  completeness: number;
+  nextSteps: string[];
+  scoringVersion: string;
+}
+
+const STOP_WORDS = new Set(["and", "the", "for", "with", "from", "into"]);
+const MATURITY_RANK: Record<Maturity, number> = {
+  idea: 0,
+  prototype: 1,
+  functional_mvp: 2,
+  tested: 3,
+  deployed: 4,
+};
+// Minimum maturity rank that suits each intended use.
+const NEEDED_RANK = { experiment: 1, pilot: 2, production: 3 } as const;
+
+const norm = (s: string) => s.trim().toLowerCase();
+const uniq = (xs: string[]) => Array.from(new Set(xs.map(norm).filter(Boolean)));
+const tokens = (s: string) =>
+  uniq(s.split(/[^a-zA-Z0-9]+/).filter((t) => t.length > 2 && !STOP_WORDS.has(t.toLowerCase())));
+
+function unknownCriterion(key: CriterionKey, reason: string): CriterionResult {
+  return { key, score: UNKNOWN_SCORE, weight: WEIGHTS[key], known: false, evidence: [], missing: [reason], critical: [] };
+}
+
+function scoreTechnology(brief: BriefInput, p: CandidateProject): CriterionResult {
+  const required = uniq(brief.requiredTechnologies);
+  const preferred = uniq(brief.preferredTechnologies);
+  const have = new Set(uniq(p.technologies));
+
+  if (required.length === 0 && preferred.length === 0) {
+    return unknownCriterion("technology", "The approved brief lists no technologies.");
+  }
+  if (have.size === 0) {
+    return unknownCriterion("technology", "The project does not list its technology stack.");
+  }
+
+  const requiredHit = required.filter((t) => have.has(t));
+  const preferredHit = preferred.filter((t) => have.has(t));
+  const requiredCoverage = required.length ? requiredHit.length / required.length : null;
+  const preferredCoverage = preferred.length ? preferredHit.length / preferred.length : null;
+
+  // Required technologies carry 80% of this criterion, preferred ones 20%.
+  const ratio =
+    requiredCoverage !== null && preferredCoverage !== null
+      ? 0.8 * requiredCoverage + 0.2 * preferredCoverage
+      : requiredCoverage !== null
+        ? requiredCoverage
+        : (preferredCoverage as number);
+
+  const evidence: string[] = [];
+  if (required.length) evidence.push(`Covers ${requiredHit.length} of ${required.length} required technologies.`);
+  if (preferred.length) evidence.push(`Covers ${preferredHit.length} of ${preferred.length} preferred technologies.`);
+
+  const critical: string[] = [];
+  if (required.length > 0 && requiredHit.length === 0) {
+    critical.push("None of the required technologies appear in the project's stack.");
+  }
+
+  return {
+    key: "technology",
+    score: Math.round(ratio * 100),
+    weight: WEIGHTS.technology,
+    known: true,
+    evidence,
+    missing: required.filter((t) => !have.has(t)).map((t) => `Required technology not listed: ${t}`),
+    critical,
+  };
+}
+
+function scoreDomain(brief: BriefInput, p: CandidateProject): CriterionResult {
+  const keywords = uniq(brief.keywords);
+  const briefTokens = brief.domain ? tokens(brief.domain) : [];
+  if (briefTokens.length === 0 && keywords.length === 0) {
+    return unknownCriterion("domain", "The approved brief has no domain or problem keywords.");
+  }
+  if (!p.domain && p.capabilities.length === 0) {
+    return unknownCriterion("domain", "The project lists no domain or capabilities.");
+  }
+
+  const projectTokens = p.domain ? tokens(p.domain) : [];
+  const overlap =
+    briefTokens.length && projectTokens.length
+      ? briefTokens.filter((t) => projectTokens.includes(t)).length /
+        Math.min(briefTokens.length, projectTokens.length)
+      : 0;
+
+  const text = norm([p.title, p.summary, ...p.capabilities].join(" "));
+  const hits = keywords.filter((k) => text.includes(k));
+  const keywordCoverage = keywords.length ? hits.length / keywords.length : 0;
+
+  let ratio: number;
+  if (briefTokens.length && keywords.length) ratio = 0.6 * overlap + 0.4 * keywordCoverage;
+  else if (briefTokens.length) ratio = overlap;
+  else ratio = keywordCoverage;
+
+  let score = Math.round(ratio * 100);
+  const missing: string[] = [];
+  // A shared generic domain label alone is not strong evidence.
+  if (keywords.length > 0 && hits.length === 0) {
+    score = Math.min(score, 60);
+    missing.push("No project capability matches the client's problem keywords.");
+  }
+
+  const evidence: string[] = [];
+  if (briefTokens.length) {
+    evidence.push(overlap > 0 ? `Domain relates to "${brief.domain}".` : `Domain differs from "${brief.domain}".`);
+  }
+  if (keywords.length) evidence.push(`Matches ${hits.length} of ${keywords.length} problem keywords.`);
+
+  return { key: "domain", score, weight: WEIGHTS.domain, known: true, evidence, missing, critical: [] };
+}
+
+function scoreDelivery(p: CandidateProject): CriterionResult {
+  if (p.completedDeliveries === null) {
+    return unknownCriterion("delivery", "Delivery history is not provided.");
+  }
+  const n = p.completedDeliveries;
+  let score = n === 0 ? 20 : n === 1 ? 60 : n === 2 ? 80 : 100;
+  const missing: string[] = [];
+  if (n > 0 && !p.deliveryEvidence) {
+    score = Math.min(score, 40);
+    missing.push("Reported deliveries have no supporting evidence.");
+  }
+  return {
+    key: "delivery",
+    score,
+    weight: WEIGHTS.delivery,
+    known: true,
+    evidence: [`${n} completed ${n === 1 ? "delivery" : "deliveries"} reported${p.deliveryEvidence ? " with evidence" : ""}.`],
+    missing,
+    critical: [],
+  };
+}
+
+function scoreAvailability(brief: BriefInput, p: CandidateProject): CriterionResult {
+  if (p.availability === "unknown") {
+    return unknownCriterion("availability", "Availability has not been declared.");
+  }
+  if (p.availability === "unavailable") {
+    return {
+      key: "availability",
+      score: 0,
+      weight: WEIGHTS.availability,
+      known: true,
+      evidence: [],
+      missing: [],
+      critical: ["The team is marked unavailable for new work."],
+    };
+  }
+
+  let score = p.availability === "available" ? 100 : 60;
+  const evidence = [p.availability === "available" ? "Declared available." : "Declared limited availability."];
+  const missing: string[] = [];
+  const critical: string[] = [];
+
+  const deadline = brief.deadline ? Date.parse(brief.deadline) : NaN;
+  const from = p.availableFrom ? Date.parse(p.availableFrom) : NaN;
+  if (Number.isNaN(deadline)) {
+    missing.push("The client gave no deadline, so timeline fit was not checked.");
+  } else if (!Number.isNaN(from) && from > deadline) {
+    score = 0;
+    critical.push(`The team is only available from ${p.availableFrom}, after the client's deadline.`);
+  }
+
+  return { key: "availability", score, weight: WEIGHTS.availability, known: true, evidence, missing, critical };
+}
+
+function scoreMaturity(brief: BriefInput, p: CandidateProject): CriterionResult {
+  const rank = MATURITY_RANK[p.maturity];
+  const label = `Declared maturity: ${p.maturity.replace("_", " ")} (self-reported, not certified).`;
+
+  if (brief.intendedUse === "unknown") {
+    return {
+      key: "maturity",
+      score: Math.round((rank / 4) * 100),
+      weight: WEIGHTS.maturity,
+      known: false,
+      evidence: [label],
+      missing: ["The client's intended use is unknown, so maturity fit is approximate."],
+      critical: [],
+    };
+  }
+
+  const needed = NEEDED_RANK[brief.intendedUse];
+  const meets = rank >= needed;
+  return {
+    key: "maturity",
+    score: meets ? 100 : Math.round((rank / needed) * 100),
+    weight: WEIGHTS.maturity,
+    known: true,
+    evidence: [label],
+    missing: meets ? [] : [`Maturity is below what a ${brief.intendedUse} use needs.`],
+    critical: [],
+  };
+}
+
+export function scoreProject(brief: BriefInput, p: CandidateProject): MatchResult {
+  const criteria = [
+    scoreTechnology(brief, p),
+    scoreDomain(brief, p),
+    scoreDelivery(p),
+    scoreAvailability(brief, p),
+    scoreMaturity(brief, p),
+  ];
+
+  const weighted = criteria.reduce((sum, c) => sum + c.score * c.weight, 0) / 100;
+  const score = Math.round(weighted * 10) / 10;
+  const completeness = criteria.filter((c) => c.known).reduce((sum, c) => sum + c.weight, 0) / 100;
+
+  const criticalFlags = criteria.flatMap((c) => c.critical);
+  const unknowns = criteria.filter((c) => !c.known).flatMap((c) => c.missing);
+  const gaps = criteria.filter((c) => c.known).flatMap((c) => c.missing);
+  const strengths = criteria.filter((c) => c.known && c.score >= 75).flatMap((c) => c.evidence);
+
+  let classification: MatchClass;
+  if (criticalFlags.length > 0) classification = "critical_gap";
+  else if (completeness < THRESHOLDS.minCompleteness) classification = "needs_more_info";
+  else if (score >= THRESHOLDS.strong) classification = "strong";
+  else if (score >= THRESHOLDS.potential) classification = "potential";
+  else classification = "weak";
+
+  const nextSteps: string[] = [];
+  if (criticalFlags.length) nextSteps.push("Resolve or discuss critical gaps before confirming project kickoff.");
+  if (unknowns.length) nextSteps.push("Review unknown details and clarify requirements directly with the team.");
+  nextSteps.push("Initiate direct contact with the student team to confirm scope and milestones.");
+
+  return {
+    projectId: p.id,
+    title: p.title,
+    score,
+    classification,
+    criteria,
+    strengths,
+    gaps,
+    unknowns,
+    criticalFlags,
+    completeness,
+    nextSteps,
+    scoringVersion: SCORING_VERSION,
+  };
+}
+
+// Same inputs always give the same order: critical gaps last, then score, title, id.
+export function rankMatches(brief: BriefInput, candidates: CandidateProject[]): MatchResult[] {
+  return candidates.map((c) => scoreProject(brief, c)).sort((a, b) => {
+    const aCritical = a.classification === "critical_gap" ? 1 : 0;
+    const bCritical = b.classification === "critical_gap" ? 1 : 0;
+    if (aCritical !== bCritical) return aCritical - bCritical;
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.title !== b.title) return a.title < b.title ? -1 : 1;
+    return a.projectId < b.projectId ? -1 : 1;
+  });
+}

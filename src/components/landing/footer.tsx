@@ -42,7 +42,7 @@ export function LandingFooter() {
         </div>
 
         <div className="mt-8 pt-6 border-t border-slate-900 text-center text-xs text-slate-600">
-          Built for authentic client-student-mentor engineering collaboration. No fabricated statistics or testimonials.
+          Built for authentic client-student engineering collaboration. No fabricated statistics or testimonials.
         </div>
       </div>
     </footer>

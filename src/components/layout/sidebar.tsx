@@ -33,12 +33,10 @@ export function DashboardSidebar({ role, userName, userEmail }: SidebarProps) {
   const pathname = usePathname();
 
   const clientLinks = [
-    { href: "/client/dashboard", label: "My Projects", icon: FolderKanban },
-    { href: "/client/organizations", label: "Organization Profile", icon: Building2 },
-    { href: "/client/matches", label: "Matched Squads", icon: Users2 },
-    { href: "/client/settings", label: "Settings", icon: Settings },
+    { href: "/client/dashboard", label: "Dashboard", icon: FolderKanban },
+    { href: "/client/requests", label: "My Requests", icon: BookOpen },
+    { href: "/client/requests/new", label: "New Request", icon: Sparkles },
   ];
-
   const studentLinks = [
     { href: "/student/dashboard", label: "Squad Dashboard", icon: FolderKanban },
     { href: "/student/team", label: "My Engineering Team", icon: Users2 },
@@ -46,25 +44,13 @@ export function DashboardSidebar({ role, userName, userEmail }: SidebarProps) {
     { href: "/student/profile", label: "Skills & Portfolio", icon: BookOpen },
   ];
 
-  const mentorLinks = [
-    { href: "/mentor/dashboard", label: "Overview", icon: FolderKanban },
-    { href: "/mentor/teams", label: "Assigned Squads", icon: Users2 },
-    { href: "/mentor/reviews", label: "Milestone Reviews", icon: CalendarCheck2 },
-    { href: "/mentor/settings", label: "Settings", icon: Settings },
-  ];
+  const links = role === "client" ? clientLinks : studentLinks;
+  const activeHref = links
+    .filter((link) => pathname === link.href || pathname.startsWith(`${link.href}/`))
+    .sort((a, b) => b.href.length - a.href.length)[0]?.href;
 
-  const links =
-    role === "client"
-      ? clientLinks
-      : role === "student"
-      ? studentLinks
-      : mentorLinks;
-
-  const roleLabel =
-    role === "client" ? "Client" : role === "student" ? "Student Squad" : "Industry Mentor";
-
-  const roleBadgeVariant =
-    role === "client" ? "default" : role === "student" ? "secondary" : "success";
+  const roleLabel = role === "client" ? "Client" : "Student Squad";
+  const roleBadgeVariant = role === "client" ? "default" : "secondary";
 
   return (
     <aside className="w-64 border-r border-slate-800 bg-[#06080d] flex flex-col h-screen sticky top-0 shrink-0">
@@ -90,7 +76,7 @@ export function DashboardSidebar({ role, userName, userEmail }: SidebarProps) {
         </div>
         {links.map((link) => {
           const Icon = link.icon;
-          const isActive = pathname === link.href;
+          const isActive = link.href === activeHref;
           return (
             <Link
               key={link.href}

@@ -1,4 +1,4 @@
-import { DEMO_PROJECTS, DEMO_TEAMS, DEMO_MENTORS } from "@/lib/demo-data";
+import { DEMO_PROJECTS, DEMO_TEAMS } from "@/lib/demo-data";
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,6 @@ import {
 export default function StudentDashboardPage() {
   const team = DEMO_TEAMS[0]; // Team Sentinel
   const matchedProject = DEMO_PROJECTS[0]; // Adaptive Phishing Defense
-  const mentor = DEMO_MENTORS[0]; // Marcus Vance
 
   const milestones = [
     { name: "Scoping & Threat Model Spec", status: "completed", date: "Week 2" },
@@ -38,7 +37,7 @@ export default function StudentDashboardPage() {
             Student Engineering Workspace
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Collaborate with your squad, track sprint deliverables, and review mentor code audits.
+            Collaborate with your squad, track sprint deliverables, and deliver verified production code.
           </p>
         </div>
 
@@ -68,13 +67,13 @@ export default function StudentDashboardPage() {
 
             <div className="p-4 rounded-xl bg-violet-950/40 border border-violet-500/30 text-center shrink-0">
               <span className="text-[11px] font-semibold text-violet-300 uppercase tracking-wider block">
-                Assigned Mentor
+                Client Partner
               </span>
               <span className="text-sm font-bold text-white mt-1 block">
-                {mentor.full_name}
+                {matchedProject.organization?.name}
               </span>
               <span className="text-[10px] text-slate-400 mt-0.5 block">
-                Cloudflare Principal Architect
+                Direct Client Engagement
               </span>
             </div>
           </div>

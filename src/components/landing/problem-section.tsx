@@ -50,7 +50,7 @@ export function LandingProblem() {
               <div className="flex items-start space-x-3">
                 <CheckCircle2 className="h-5 w-5 text-indigo-400 shrink-0 mt-0.5" />
                 <p className="text-sm text-indigo-200">
-                  <strong className="text-white">ProjectBridge Solution:</strong> Scoped, time-boxed challenges assigned to vetted student engineering squads overseen by dedicated senior industry mentors.
+                  <strong className="text-white">ProjectBridge Solution:</strong> Scoped, time-boxed challenges matched directly to vetted student engineering squads based on verifiable capabilities and readiness evidence.
                 </p>
               </div>
             </CardContent>
@@ -80,14 +80,14 @@ export function LandingProblem() {
               <div className="flex items-start space-x-3">
                 <XCircle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
                 <p className="text-sm text-slate-300">
-                  <strong className="text-slate-100">Lack of senior feedback:</strong> Capstone students rarely receive rigorous line-by-line pull request audits or production architecture feedback from experienced tech leads.
+                  <strong className="text-slate-100">Lack of direct client interaction:</strong> Capstone students rarely collaborate directly with commercial stakeholders on production-grade requirements.
                 </p>
               </div>
 
               <div className="flex items-start space-x-3">
                 <CheckCircle2 className="h-5 w-5 text-violet-400 shrink-0 mt-0.5" />
                 <p className="text-sm text-violet-200">
-                  <strong className="text-white">ProjectBridge Solution:</strong> Build mission-critical software for real commercial clients with structured sprints, weekly mentor feedback, and verifiable proof of delivery.
+                  <strong className="text-white">ProjectBridge Solution:</strong> Build mission-critical software for real commercial clients with structured briefs, direct stakeholder matching, and verifiable proof of delivery.
                 </p>
               </div>
             </CardContent>

@@ -18,9 +18,9 @@ export function LandingHowItWorks() {
     },
     {
       number: "03",
-      title: "Mentor-Guided Sprints",
+      title: "Direct Engagement",
       description:
-        "An assigned senior industry mentor conducts weekly architecture checkpoints, code reviews, and milestone audits to guarantee code quality.",
+        "Clients inspect ranked recommendations, 5-factor score breakdowns, and readiness evidence to directly engage with student engineering teams.",
       icon: UserCheck,
     },
     {

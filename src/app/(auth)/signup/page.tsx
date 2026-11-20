@@ -8,7 +8,7 @@ import { signUpAction } from "@/actions/auth";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Terminal, ArrowRight, AlertCircle, Briefcase, GraduationCap, Lock } from "lucide-react";
+import { Terminal, ArrowRight, AlertCircle, Briefcase, GraduationCap } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 function SubmitButton() {
@@ -98,13 +98,7 @@ function SignUpForm() {
           </button>
         </div>
 
-        {/* Mentor notice */}
-        <div className="mb-6 p-3 rounded-lg bg-slate-950/60 border border-slate-800/80 flex items-start space-x-2.5 text-[11px] text-slate-400">
-          <Lock className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
-          <span>
-            <strong>Mentor Security Policy:</strong> Mentor accounts are created strictly by trusted administrative action and cannot be self-registered.
-          </span>
-        </div>
+
 
         <form action={handleSubmit} className="space-y-4">
           <input type="hidden" name="role" value={role} />

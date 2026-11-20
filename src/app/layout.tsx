@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "ProjectBridge — Match Client Problems to Student Software Projects",
   description:
-    "An enterprise platform connecting real-world business challenges with ambitious student software engineering squads, guided by industry mentors.",
+    "An enterprise platform connecting real-world business challenges with ambitious student software engineering squads through explainable, deterministic matching.",
 };
 
 export default function RootLayout({
