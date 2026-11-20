@@ -28,7 +28,7 @@ export function LandingCta() {
               </CardTitle>
               <p className="text-sm text-slate-400 mt-2">
                 Have a backlogged tool, simulation sandbox, or prototype you need built?
-                Post your challenge and match with a capable student engineering team.
+                Post your challenge and match with a mentored student engineering team.
               </p>
             </CardHeader>
             <CardContent className="p-0 pt-6">
@@ -52,7 +52,7 @@ export function LandingCta() {
               </CardTitle>
               <p className="text-sm text-slate-400 mt-2">
                 Tired of toy tutorials? Assemble your university squad, match with commercial clients,
-                and deliver production-ready software with verifiable proof.
+                and receive active pull request feedback from senior mentors.
               </p>
             </CardHeader>
             <CardContent className="p-0 pt-6">

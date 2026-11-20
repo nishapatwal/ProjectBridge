@@ -27,13 +27,16 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
-  const setDemoCredentials = (role: "client" | "student") => {
+  const setDemoCredentials = (role: "client" | "student" | "mentor") => {
     if (role === "client") {
       setEmail("sarah.jenkins@cybershield.demo");
       setPassword("ClientDemo2026!");
-    } else {
+    } else if (role === "student") {
       setEmail("alex.rivera@student.demo");
       setPassword("StudentDemo2026!");
+    } else {
+      setEmail("marcus.vance@mentor.demo");
+      setPassword("MentorDemo2026!");
     }
     setError(null);
   };
@@ -123,7 +126,7 @@ export default function LoginPage() {
               <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block mb-2.5">
                 Quick-Fill Demo Credentials
               </span>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -141,6 +144,15 @@ export default function LoginPage() {
                   className="text-xs border-slate-800 hover:bg-slate-800/80 hover:text-violet-300 text-slate-300 px-2"
                 >
                   Student Demo
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDemoCredentials("mentor")}
+                  className="text-xs border-slate-800 hover:bg-slate-800/80 hover:text-emerald-300 text-slate-300 px-2"
+                >
+                  Mentor Demo
                 </Button>
               </div>
             </div>

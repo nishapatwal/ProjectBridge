@@ -40,8 +40,9 @@ export default function AccessDeniedPage() {
           <CardContent className="pt-6 space-y-4 text-center">
             <p className="text-sm text-slate-300 leading-relaxed">
               You do not have authorization to view this area. ProjectBridge enforces strict multi-tenant boundaries between{" "}
-              <strong className="text-white">Client</strong> and{" "}
-              <strong className="text-white">Student Squad</strong> dashboards.
+              <strong className="text-white">Client</strong>,{" "}
+              <strong className="text-white">Student Squad</strong>, and{" "}
+              <strong className="text-white">Mentor</strong> dashboards.
             </p>
 
             {demoRole && (
