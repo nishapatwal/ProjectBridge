@@ -116,7 +116,10 @@ async function callGemini(apiKey: string, intake: Intake): Promise<Brief | null>
         signal: AbortSignal.timeout(25000),
       },
     );
-    if (!response.ok) return null;
+     if (!response.ok) {
+      console.error("Gemini request failed with status", response.status);
+      return null;
+    }
     const data = await response.json();
     const text: string | undefined = data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) return null;
