@@ -1,5 +1,5 @@
 "use server";
-
+import { createServiceClient } from "@/lib/supabase/service";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -66,12 +66,22 @@ export async function createRequestAction(formData: FormData) {
 }
 
 export async function saveBriefAction(formData: FormData) {
+  
   const { supabase, user } = await requireRole("client");
-
+  
   const requestId = z.string().uuid().safeParse(formData.get("requestId"));
   if (!requestId.success) redirect("/client/requests");
   const path = `/client/requests/${requestId.data}`;
-
+    const { data: owned } = await supabase
+    .from("client_requests")
+    .select("status")
+    .eq("id", requestId.data)
+    .eq("created_by", user.id)
+    .maybeSingle();
+  if (!owned) redirect("/client/requests");
+  if (owned.status === "closed") {
+    redirect(`${path}?error=${encodeURIComponent("This request was withdrawn and can no longer be changed.")}`);
+  }
   const parsed = briefSchema.safeParse(briefCandidateFromForm(formData));
   if (!parsed.success) {
     redirect(`${path}?error=${encodeURIComponent(messageFrom(parsed.error))}`);
@@ -186,4 +196,93 @@ export async function saveBriefAction(formData: FormData) {
       approving ? "Brief approved and candidate matches evaluated." : "Draft saved."
     )}`
   );
+}
+const detailsSchema = z.object({
+  requestId: z.string().uuid(),
+  title: z.string().trim().min(5, "Title needs at least 5 characters").max(150),
+  problem: z.string().trim().min(20, "Describe the problem in at least 20 characters").max(5000),
+  deadline: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a valid date").or(z.literal("")),
+  budget: z.string().trim().max(200),
+});
+
+export async function updateRequestDetailsAction(formData: FormData) {
+  const { supabase, user } = await requireRole("client");
+
+  const parsed = detailsSchema.safeParse(Object.fromEntries(formData.entries()));
+  if (!parsed.success) {
+    const id = z.string().uuid().safeParse(formData.get("requestId"));
+    redirect(
+      id.success
+        ? `/client/requests/${id.data}?error=${encodeURIComponent(messageFrom(parsed.error))}`
+        : "/client/requests",
+    );
+  }
+  const { requestId, title, problem, deadline, budget } = parsed.data;
+  const path = `/client/requests/${requestId}`;
+
+  const { data: owned } = await supabase
+    .from("client_requests")
+    .select("id, status")
+    .eq("id", requestId)
+    .eq("created_by", user.id)
+    .maybeSingle();
+  if (!owned) redirect("/client/requests");
+  if (owned.status === "closed") {
+    redirect(`${path}?error=${encodeURIComponent("This request was withdrawn and can no longer be changed.")}`);
+  }
+
+  const { error } = await createServiceClient()
+    .from("client_requests")
+    .update({
+      title,
+      raw_problem_description: problem,
+      deadline: deadline || null,
+      budget_note: budget || null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", requestId)
+    .eq("created_by", user.id);
+
+  if (error) {
+    redirect(`${path}?error=${encodeURIComponent("Could not save your changes. Please try again.")}`);
+  }
+
+  revalidatePath(path);
+  revalidatePath("/client/requests");
+  revalidatePath("/client/dashboard");
+  redirect(`${path}?notice=${encodeURIComponent("Request details updated.")}`);
+}
+
+export async function withdrawRequestAction(formData: FormData) {
+  const { supabase, user } = await requireRole("client");
+
+  const requestId = z.string().uuid().safeParse(formData.get("requestId"));
+  if (!requestId.success) redirect("/client/requests");
+  const path = `/client/requests/${requestId.data}`;
+
+  const { data: owned } = await supabase
+    .from("client_requests")
+    .select("id, status")
+    .eq("id", requestId.data)
+    .eq("created_by", user.id)
+    .maybeSingle();
+  if (!owned) redirect("/client/requests");
+  if (owned.status === "closed") {
+    redirect(`${path}?notice=${encodeURIComponent("This request is already withdrawn.")}`);
+  }
+
+  const { error } = await createServiceClient()
+    .from("client_requests")
+    .update({ status: "closed", updated_at: new Date().toISOString() })
+    .eq("id", requestId.data)
+    .eq("created_by", user.id);
+
+  if (error) {
+    redirect(`${path}?error=${encodeURIComponent("Could not withdraw the request. Please try again.")}`);
+  }
+
+  revalidatePath(path);
+  revalidatePath("/client/requests");
+  revalidatePath("/client/dashboard");
+  redirect(`${path}?notice=${encodeURIComponent("Request withdrawn.")}`);
 }
