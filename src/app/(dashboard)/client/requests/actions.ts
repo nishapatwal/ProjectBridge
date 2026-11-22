@@ -1,5 +1,5 @@
 "use server";
-import { createServiceClient } from "@/lib/supabase/service";
+
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -7,14 +7,8 @@ import { requireRole } from "@/lib/auth";
 import { briefSchema, intakeSchema } from "@/lib/briefs/schema";
 import { briefCandidateFromForm, stableJson } from "@/lib/briefs/form";
 import { generateBrief } from "@/lib/briefs/generate";
-
-import {
-  rankMatches,
-  type Availability,
-  type BriefInput,
-  type CandidateProject,
-  type Maturity,
-} from "@/lib/matching/engine";
+import { runMatching } from "@/lib/matching/run";
+import { createServiceClient } from "@/lib/supabase/service";
 
 function messageFrom(error: z.ZodError): string {
   return error.issues.map((issue) => `${issue.path.join(".") || "form"}: ${issue.message}`).join("; ");
@@ -66,13 +60,13 @@ export async function createRequestAction(formData: FormData) {
 }
 
 export async function saveBriefAction(formData: FormData) {
-  
   const { supabase, user } = await requireRole("client");
-  
+
   const requestId = z.string().uuid().safeParse(formData.get("requestId"));
   if (!requestId.success) redirect("/client/requests");
   const path = `/client/requests/${requestId.data}`;
-    const { data: owned } = await supabase
+
+  const { data: owned } = await supabase
     .from("client_requests")
     .select("status")
     .eq("id", requestId.data)
@@ -82,6 +76,7 @@ export async function saveBriefAction(formData: FormData) {
   if (owned.status === "closed") {
     redirect(`${path}?error=${encodeURIComponent("This request was withdrawn and can no longer be changed.")}`);
   }
+
   const parsed = briefSchema.safeParse(briefCandidateFromForm(formData));
   if (!parsed.success) {
     redirect(`${path}?error=${encodeURIComponent(messageFrom(parsed.error))}`);
@@ -89,114 +84,75 @@ export async function saveBriefAction(formData: FormData) {
 
   const { data: latest } = await supabase
     .from("project_briefs")
-    .select("version, content, source, approval_status")
+    .select("id, version, content, source, approval_status")
     .eq("client_request_id", requestId.data)
     .order("version", { ascending: false })
     .limit(1)
     .maybeSingle();
-
   if (!latest) redirect("/client/requests");
 
   const approving = formData.get("intent") === "approve";
   const changed = stableJson(parsed.data) !== stableJson(latest.content as Record<string, unknown>);
 
-  if (!changed && (!approving || latest.approval_status === "approved")) {
+  if (!changed && !approving) {
     redirect(`${path}?notice=${encodeURIComponent("No changes to save.")}`);
   }
 
-  // Approved versions are immutable, so every save or approval is a new version row.
-  const { data: insertedBrief, error } = await supabase
-    .from("project_briefs")
-    .insert({
-      client_request_id: requestId.data,
-      version: latest.version + 1,
-      content: parsed.data,
-      source: changed ? "manual" : latest.source,
-      approval_status: approving ? "approved" : "draft",
-      approved_by: approving ? user.id : null,
-      approved_at: approving ? new Date().toISOString() : null,
-      created_by: user.id,
-    })
-    .select("id")
-    .single();
+  // Approved versions are immutable, so a change or a first approval is always a new version row.
+  const needsNewVersion = changed || (approving && latest.approval_status !== "approved");
+  let briefId = latest.id;
 
-  if (error || !insertedBrief) {
-    redirect(`${path}?error=${encodeURIComponent("Could not save the brief. Please reload and try again.")}`);
-  }
-
-  if (approving) {
-    const input: BriefInput = {
-      domain: parsed.data.domain,
-      keywords: parsed.data.keywords,
-      requiredTechnologies: parsed.data.requiredTechnologies,
-      preferredTechnologies: parsed.data.preferredTechnologies,
-      deadline: parsed.data.deadline,
-      intendedUse: parsed.data.intendedUse,
-    };
-
-    const { data: projects } = await supabase.from("student_projects").select("*");
-
-    let matchCount = 0;
-    if (projects && projects.length > 0) {
-      const candidates: CandidateProject[] = projects.map((project) => ({
-        id: project.id,
-        title: project.title,
-        summary: project.summary,
-        domain: project.domain,
-        technologies: project.technologies ?? [],
-        capabilities: project.capabilities ?? [],
-        maturity: project.maturity as Maturity,
-        availability: project.availability as Availability,
-        availableFrom: project.available_from,
-        completedDeliveries: project.completed_deliveries,
-        deliveryEvidence: project.delivery_evidence,
-      }));
-
-      const ranked = rankMatches(input, candidates);
-      const rows = ranked.map((result) => ({
+  if (needsNewVersion) {
+    const { data: inserted, error } = await supabase
+      .from("project_briefs")
+      .insert({
         client_request_id: requestId.data,
-        student_project_id: result.projectId,
-        brief_id: insertedBrief.id,
-        score: result.score,
-        classification: result.classification,
-        criterion_scores: {
-          projectTitle: result.title,
-          criteria: result.criteria,
-          nextSteps: result.nextSteps,
-        },
-        strengths: result.strengths,
-        gaps: result.gaps,
-        unknowns: result.unknowns,
-        critical_flags: result.criticalFlags,
-        completeness: result.completeness,
-        scoring_version: result.scoringVersion,
-      }));
-
-      const { error: matchError } = await supabase
-        .from("match_results")
-        .upsert(rows, { onConflict: "client_request_id,student_project_id" });
-
-      if (!matchError) {
-        matchCount = rows.length;
-      }
-    }
-
-    await supabase
-      .from("client_requests")
-      .update({
-        status: matchCount > 0 ? "matched" : "brief_approved",
-        updated_at: new Date().toISOString(),
+        version: latest.version + 1,
+        content: parsed.data,
+        source: changed ? "manual" : latest.source,
+        approval_status: approving ? "approved" : "draft",
+        approved_by: approving ? user.id : null,
+        approved_at: approving ? new Date().toISOString() : null,
+        created_by: user.id,
       })
-      .eq("id", requestId.data);
+      .select("id")
+      .single();
+
+    if (error || !inserted) {
+      redirect(`${path}?error=${encodeURIComponent("Could not save the brief. Please reload and try again.")}`);
+    }
+    briefId = inserted.id;
   }
 
-  revalidatePath(path);
-  redirect(
-    `${path}?notice=${encodeURIComponent(
-      approving ? "Brief approved and candidate matches evaluated." : "Draft saved."
-    )}`
-  );
+  let notice = "Draft saved.";
+  if (approving) {
+    // Ownership was checked above, so scoring and the status change can run on the server.
+    const result = await runMatching(requestId.data, briefId, parsed.data);
+    const matched = !result.error && result.count > 0;
+
+    await createServiceClient()
+      .from("client_requests")
+      .update({ status: matched ? "matched" : "brief_approved", updated_at: new Date().toISOString() })
+      .eq("id", requestId.data)
+      .eq("created_by", user.id);
+
+    if (result.error) {
+      notice = "Brief approved, but matching could not run. Please try again.";
+    } else if (result.count === 0) {
+      notice = "Brief approved. No student projects are available to match yet.";
+    } else {
+            notice = `Brief approved. ${result.count} projects were evaluated. Open the request to see your matches.`;
+    }
+  }
+
+   revalidatePath(path);
+  revalidatePath("/client/requests");
+  revalidatePath("/client/dashboard");
+
+  // After approving, return to the list. A saved draft stays on the page so the client can keep editing.
+  redirect(approving ? `/client/requests?notice=${encodeURIComponent(notice)}` : `${path}?notice=${encodeURIComponent(notice)}`);
 }
+
 const detailsSchema = z.object({
   requestId: z.string().uuid(),
   title: z.string().trim().min(5, "Title needs at least 5 characters").max(150),
@@ -208,22 +164,21 @@ const detailsSchema = z.object({
 export async function updateRequestDetailsAction(formData: FormData) {
   const { supabase, user } = await requireRole("client");
 
+  const id = z.string().uuid().safeParse(formData.get("requestId"));
+  if (!id.success) redirect("/client/requests");
+  const path = `/client/requests/${id.data}`;
+  const editPath = `${path}?edit=1`;
+
   const parsed = detailsSchema.safeParse(Object.fromEntries(formData.entries()));
   if (!parsed.success) {
-    const id = z.string().uuid().safeParse(formData.get("requestId"));
-    redirect(
-      id.success
-        ? `/client/requests/${id.data}?error=${encodeURIComponent(messageFrom(parsed.error))}`
-        : "/client/requests",
-    );
+    redirect(`${editPath}&error=${encodeURIComponent(messageFrom(parsed.error))}`);
   }
-  const { requestId, title, problem, deadline, budget } = parsed.data;
-  const path = `/client/requests/${requestId}`;
+  const { title, problem, deadline, budget } = parsed.data;
 
   const { data: owned } = await supabase
     .from("client_requests")
     .select("id, status")
-    .eq("id", requestId)
+    .eq("id", id.data)
     .eq("created_by", user.id)
     .maybeSingle();
   if (!owned) redirect("/client/requests");
@@ -231,7 +186,7 @@ export async function updateRequestDetailsAction(formData: FormData) {
     redirect(`${path}?error=${encodeURIComponent("This request was withdrawn and can no longer be changed.")}`);
   }
 
-  const { error } = await createServiceClient()
+  const { data: updated, error } = await createServiceClient()
     .from("client_requests")
     .update({
       title,
@@ -240,17 +195,21 @@ export async function updateRequestDetailsAction(formData: FormData) {
       budget_note: budget || null,
       updated_at: new Date().toISOString(),
     })
-    .eq("id", requestId)
-    .eq("created_by", user.id);
+    .eq("id", id.data)
+    .eq("created_by", user.id)
+    .select("id");
 
-  if (error) {
-    redirect(`${path}?error=${encodeURIComponent("Could not save your changes. Please try again.")}`);
+   if (error || !updated || updated.length === 0) {
+    const reason = error?.message ?? "no row was updated";
+    console.error("updateRequestDetailsAction failed:", reason);
+    const detail = process.env.NODE_ENV !== "production" ? ` (${reason})` : "";
+    redirect(`${editPath}&error=${encodeURIComponent("Could not save your changes. Please try again." + detail)}`);
   }
 
   revalidatePath(path);
   revalidatePath("/client/requests");
   revalidatePath("/client/dashboard");
-  redirect(`${path}?notice=${encodeURIComponent("Request details updated.")}`);
+  redirect(`/client/requests?notice=${encodeURIComponent("Request updated.")}`);
 }
 
 export async function withdrawRequestAction(formData: FormData) {
@@ -271,18 +230,20 @@ export async function withdrawRequestAction(formData: FormData) {
     redirect(`${path}?notice=${encodeURIComponent("This request is already withdrawn.")}`);
   }
 
-  const { error } = await createServiceClient()
+  const { data: closed, error } = await createServiceClient()
     .from("client_requests")
     .update({ status: "closed", updated_at: new Date().toISOString() })
     .eq("id", requestId.data)
-    .eq("created_by", user.id);
+    .eq("created_by", user.id)
+    .select("id");
 
-  if (error) {
+  if (error || !closed || closed.length === 0) {
+    console.error("withdrawRequestAction failed:", error?.message ?? "no row was updated");
     redirect(`${path}?error=${encodeURIComponent("Could not withdraw the request. Please try again.")}`);
   }
 
   revalidatePath(path);
   revalidatePath("/client/requests");
   revalidatePath("/client/dashboard");
-  redirect(`${path}?notice=${encodeURIComponent("Request withdrawn.")}`);
+  redirect(`/client/requests?notice=${encodeURIComponent("Request withdrawn.")}`);
 }

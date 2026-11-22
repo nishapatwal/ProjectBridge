@@ -2,10 +2,11 @@ import { notFound } from "next/navigation";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { BRIEF_FIELDS, briefSchema, INTENDED_USES } from "@/lib/briefs/schema";
+import { ui, statusLabel, formatDateTime } from "@/lib/ui";
+import { createServiceClient } from "@/lib/supabase/service";
+import { RequestOverview } from "@/components/requests/request-overview";
+import { RequestEditForm } from "@/components/requests/request-edit-form";
 import { saveBriefAction } from "../actions";
-
-const inputClass =
-  "w-full rounded-md border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500";
 
 const SOURCE_LABELS: Record<string, { label: string; style: string; title: string }> = {
   demo_fallback: {
@@ -50,7 +51,7 @@ type StoredCriterion = {
   missing: string[];
 };
 
-function BulletList({ title, items, tone }: { title: string; items: string[]; tone: string }) {
+function BulletList({ title, items, tone }: { title: string; items?: string[]; tone: string }) {
   if (!items || items.length === 0) return null;
   return (
     <div>
@@ -69,18 +70,22 @@ export default async function ClientRequestPage({
   searchParams,
 }: {
   params: { id: string };
-  searchParams: { error?: string; notice?: string };
+  searchParams: { error?: string; notice?: string; edit?: string };
 }) {
   const { supabase, user } = await requireRole("client");
   if (!z.string().uuid().safeParse(params.id).success) notFound();
 
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, title, status, created_by")
+    .select("id, title, status, created_by, created_at, updated_at, deadline, budget_note, raw_problem_description")
     .eq("id", params.id)
     .eq("created_by", user.id)
     .maybeSingle();
   if (!request) notFound();
+
+  if (searchParams.edit === "1" && request.status !== "closed") {
+    return <RequestEditForm request={request} error={searchParams.error} />;
+  }
 
   const { data: versions } = await supabase
     .from("project_briefs")
@@ -91,7 +96,8 @@ export default async function ClientRequestPage({
   const latest = versions?.[0];
   const parsedBrief = latest ? briefSchema.safeParse(latest.content) : null;
 
-  const { data: matchRows } = await supabase
+  // Ownership of this request was confirmed above, so reading its matches here is safe.
+  const { data: matchRows } = await createServiceClient()
     .from("match_results")
     .select("*")
     .eq("client_request_id", request.id);
@@ -106,31 +112,19 @@ export default async function ClientRequestPage({
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div>
-        <span className="rounded bg-slate-800 px-2 py-0.5 text-xs uppercase text-slate-300">
-          {request.status.replaceAll("_", " ")}
-        </span>
-        <h1 className="mt-2 text-2xl font-bold text-white">{request.title}</h1>
+        <span className={ui.badge}>{statusLabel(request.status)}</span>
+        <h1 className={`mt-2 ${ui.title}`}>{request.title}</h1>
       </div>
 
-      {searchParams.error && (
-        <p role="alert" className="rounded-md border border-red-500/30 bg-red-950/40 p-3 text-sm text-red-300">
-          {searchParams.error}
-        </p>
-      )}
-      {searchParams.notice && (
-        <p role="status" className="rounded-md border border-emerald-500/30 bg-emerald-950/30 p-3 text-sm text-emerald-300">
-          {searchParams.notice}
-        </p>
-      )}
+      <RequestOverview request={request} />
 
-      {latest?.approval_status === "approved" && (
-        <p className="rounded-md border border-emerald-500/30 bg-emerald-950/30 p-3 text-sm text-emerald-300">
-          Version {latest.version} is approved and used for deterministic matching.
-        </p>
-      )}
+      {searchParams.error && <p role="alert" className={ui.error}>{searchParams.error}</p>}
+      {searchParams.notice && <p role="status" className={ui.notice}>{searchParams.notice}</p>}
 
-      {parsedBrief?.success ? (
-        <form action={saveBriefAction} className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+      {request.status === "closed" ? (
+        <p className="text-sm text-slate-400">This request was withdrawn, so the brief is read-only.</p>
+      ) : parsedBrief?.success ? (
+        <form action={saveBriefAction} className={`${ui.card} space-y-4`}>
           <input type="hidden" name="requestId" value={request.id} />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-lg font-semibold text-white">Project brief (version {latest?.version})</h2>
@@ -149,61 +143,52 @@ export default async function ClientRequestPage({
             const value = Array.isArray(raw) ? raw.join("\n") : (raw ?? "");
             return (
               <div key={field.key}>
-                <label htmlFor={field.key} className="mb-1 block text-sm font-medium text-slate-200">
-                  {field.label}
-                </label>
+                <label htmlFor={field.key} className={ui.label}>{field.label}</label>
                 {field.kind === "list" || field.kind === "area" ? (
                   <textarea id={field.key} name={field.key} defaultValue={value}
-                    rows={field.kind === "area" ? 4 : 3} className={inputClass} />
+                    rows={field.kind === "area" ? 4 : 3} className={ui.input} />
                 ) : field.kind === "intendedUse" ? (
-                  <select id={field.key} name={field.key} defaultValue={value} className={inputClass}>
+                  <select id={field.key} name={field.key} defaultValue={value} className={ui.input}>
                     {INTENDED_USES.map((use) => (
                       <option key={use} value={use}>{use}</option>
                     ))}
                   </select>
                 ) : (
                   <input id={field.key} name={field.key} type={field.kind === "date" ? "date" : "text"}
-                    defaultValue={value} className={inputClass} />
+                    defaultValue={value} className={ui.input} />
                 )}
-                {field.hint && <p className="mt-1 text-xs text-slate-500">{field.hint}</p>}
+                {field.hint && <p className={ui.hint}>{field.hint}</p>}
               </div>
             );
           })}
 
           <div className="flex flex-wrap gap-3 pt-2">
-            <button type="submit" name="intent" value="save"
-              className="rounded-md border border-slate-700 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800">
+            <button type="submit" name="intent" value="save" className={ui.secondaryButton}>
               Save draft
             </button>
-            <button type="submit" name="intent" value="approve"
-              className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
-              Approve this version & run matching
+            <button type="submit" name="intent" value="approve" className={ui.primaryButton}>
+              Approve and find matches
             </button>
           </div>
+          <p className={ui.hint}>
+            Approving scores every student project against this brief and shows the ranked results below.
+          </p>
         </form>
       ) : (
-        <p className="text-sm text-slate-400">
-          No valid brief is available for this request yet. Please reload the page.
-        </p>
+        <p className="text-sm text-slate-400">No valid brief is available yet. Please reload the page.</p>
       )}
 
-      {matches.length > 0 && (
+      {request.status !== "closed" && (
         <section className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-800 pb-3">
-            <div>
-              <h2 className="text-xl font-bold text-white">Ranked Project Recommendations</h2>
-              <p className="text-xs text-slate-400">
-                Directly calculated by the deterministic matching engine from your approved brief.
-              </p>
-            </div>
-            <span className="text-xs font-mono text-slate-400 bg-slate-900 border border-slate-800 px-2.5 py-1 rounded">
-              {matches.length} candidate{matches.length === 1 ? "" : "s"} evaluated
-            </span>
-          </div>
+          <h2 className="text-xl font-bold text-white">Matching projects</h2>
 
-          <div className="space-y-4">
-            {matches.map((match, index) => {
-              const details = match.criterion_scores as {
+          {matches.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-700 p-6 text-sm text-slate-400">
+              No matches yet. Approve your brief to find matching projects.
+            </p>
+          ) : (
+            matches.map((match, index) => {
+              const details = (match.criterion_scores ?? {}) as {
                 projectTitle?: string;
                 criteria?: StoredCriterion[];
                 nextSteps?: string[];
@@ -211,10 +196,10 @@ export default async function ClientRequestPage({
               const badge = CLASS_STYLES[match.classification] ?? CLASS_STYLES.weak;
 
               return (
-                <article key={match.id} className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                <article key={match.id} className={`${ui.card} space-y-4`}>
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <p className="text-xs font-mono text-slate-500 uppercase tracking-wider">Rank #{index + 1}</p>
+                      <p className="text-xs uppercase tracking-wider text-slate-500">Rank {index + 1}</p>
                       <h3 className="text-lg font-semibold text-white">{details.projectTitle ?? "Student project"}</h3>
                       <span className={`mt-1.5 inline-block rounded border px-2.5 py-0.5 text-xs font-medium ${badge.style}`}>
                         {badge.label}
@@ -231,49 +216,41 @@ export default async function ClientRequestPage({
                   <BulletList title="Critical requirement not met" items={match.critical_flags} tone="text-red-400" />
 
                   <div className="space-y-2">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Five-Factor Score Breakdown
-                    </p>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Score breakdown</p>
                     {(details.criteria ?? []).map((criterion) => (
-                      <div key={criterion.key} className="rounded-md bg-slate-950/60 p-3 border border-slate-800/80">
+                      <div key={criterion.key} className="rounded-md border border-slate-800/80 bg-slate-950/60 p-3">
                         <div className="flex justify-between text-sm">
                           <span className="text-slate-200">
                             {CRITERION_LABELS[criterion.key] ?? criterion.key}{" "}
                             <span className="text-xs text-slate-500">(weight {criterion.weight}%)</span>
                           </span>
-                          <span className="font-mono text-slate-300">
+                          <span className="text-slate-300">
                             {criterion.score}/100{criterion.known ? "" : " · unknown"}
                           </span>
                         </div>
                         <div className="mt-1.5 h-1.5 overflow-hidden rounded bg-slate-800">
-                          <div className="h-full bg-indigo-500 transition-all" style={{ width: `${criterion.score}%` }} />
+                          <div className="h-full bg-indigo-500" style={{ width: `${criterion.score}%` }} />
                         </div>
-                        <ul className="mt-2 list-disc pl-5 text-xs text-slate-400 space-y-0.5">
-                          {criterion.evidence.map((item, i) => (
-                            <li key={`e${i}`}>{item}</li>
-                          ))}
-                          {criterion.missing.map((item, i) => (
-                            <li key={`m${i}`} className="text-amber-400">
-                              {item}
-                            </li>
-                          ))}
+                        <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-slate-400">
+                          {criterion.evidence.map((item, i) => <li key={`e${i}`}>{item}</li>)}
+                          {criterion.missing.map((item, i) => <li key={`m${i}`} className="text-amber-400">{item}</li>)}
                         </ul>
                       </div>
                     ))}
                   </div>
 
-                  <BulletList title="Strengths & Readiness Evidence" items={match.strengths} tone="text-emerald-400" />
-                  <BulletList title="Identified Gaps" items={match.gaps} tone="text-amber-400" />
-                  <BulletList title="Unknown Data" items={match.unknowns} tone="text-slate-400" />
-                  <BulletList title="Recommended Direct Next Steps" items={details.nextSteps ?? []} tone="text-indigo-400" />
+                  <BulletList title="Strengths" items={match.strengths} tone="text-emerald-400" />
+                  <BulletList title="Gaps" items={match.gaps} tone="text-amber-400" />
+                  <BulletList title="Unknown information" items={match.unknowns} tone="text-slate-400" />
+                  <BulletList title="Recommended next steps" items={details.nextSteps} tone="text-indigo-400" />
 
-                  <p className="text-xs text-slate-500 border-t border-slate-800/80 pt-3">
-                    Scoring version {match.scoring_version}. All scores calculated from deterministic matching rules, not opaque AI models.
+                  <p className="border-t border-slate-800/80 pt-3 text-xs text-slate-500">
+                    Scoring version {match.scoring_version}. Scores come from fixed rules, not from AI.
                   </p>
                 </article>
               );
-            })}
-          </div>
+            })
+          )}
         </section>
       )}
 
@@ -284,7 +261,7 @@ export default async function ClientRequestPage({
             {versions.map((version) => (
               <li key={version.version}>
                 Version {version.version}: {version.approval_status}, source {version.source.replaceAll("_", " ")},{" "}
-                {new Date(version.created_at).toLocaleString()}
+                {formatDateTime(version.created_at)}
               </li>
             ))}
           </ul>

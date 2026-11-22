@@ -1,0 +1,72 @@
+import { createServiceClient } from "@/lib/supabase/service";
+import type { Brief } from "@/lib/briefs/schema";
+import {
+  rankMatches,
+  type Availability,
+  type BriefInput,
+  type CandidateProject,
+  type Maturity,
+} from "./engine";
+
+// Callers must confirm the user owns the request before calling this.
+// It uses elevated access so that match rows are written by the server, never by the browser.
+export async function runMatching(
+  requestId: string,
+  briefId: string,
+  brief: Brief,
+): Promise<{ count: number; error?: string }> {
+  const service = createServiceClient();
+
+  const { data: projects, error } = await service.from("student_projects").select("*");
+  if (error) return { count: 0, error: "Could not load student projects." };
+  if (!projects || projects.length === 0) return { count: 0 };
+
+  const input: BriefInput = {
+    domain: brief.domain,
+    keywords: brief.keywords,
+    requiredTechnologies: brief.requiredTechnologies,
+    preferredTechnologies: brief.preferredTechnologies,
+    deadline: brief.deadline,
+    intendedUse: brief.intendedUse,
+  };
+
+  const candidates: CandidateProject[] = projects.map((project) => ({
+    id: project.id,
+    title: project.title,
+    summary: project.summary,
+    domain: project.domain,
+    technologies: project.technologies ?? [],
+    capabilities: project.capabilities ?? [],
+    maturity: project.maturity as Maturity,
+    availability: project.availability as Availability,
+    availableFrom: project.available_from,
+    completedDeliveries: project.completed_deliveries,
+    deliveryEvidence: project.delivery_evidence,
+  }));
+
+  const rows = rankMatches(input, candidates).map((result) => ({
+    client_request_id: requestId,
+    student_project_id: result.projectId,
+    brief_id: briefId,
+    score: result.score,
+    classification: result.classification,
+    criterion_scores: {
+      projectTitle: result.title,
+      criteria: result.criteria,
+      nextSteps: result.nextSteps,
+    },
+    strengths: result.strengths,
+    gaps: result.gaps,
+    unknowns: result.unknowns,
+    critical_flags: result.criticalFlags,
+    completeness: result.completeness,
+    scoring_version: result.scoringVersion,
+  }));
+
+  const { error: saveError } = await service
+    .from("match_results")
+    .upsert(rows, { onConflict: "client_request_id,student_project_id" });
+  if (saveError) return { count: 0, error: "Could not save match results." };
+
+  return { count: rows.length };
+}
