@@ -1,152 +1,99 @@
-import { DEMO_PROJECTS, DEMO_TEAMS, DEMO_MENTORS } from "@/lib/demo-data";
-import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  Users2,
-  FolderKanban,
-  ShieldCheck,
-  CheckCircle2,
-  Calendar,
-  GitPullRequest,
-  ArrowUpRight,
-  Code2,
-} from "lucide-react";
+import Link from "next/link";
+import { requireRole } from "@/lib/auth";
+import { ui } from "@/lib/ui";
 
-export default function StudentDashboardPage() {
-  const team = DEMO_TEAMS[0]; // Team Sentinel
-  const matchedProject = DEMO_PROJECTS[0]; // Adaptive Phishing Defense
-  const mentor = DEMO_MENTORS[0]; // Marcus Vance
+const MATURITY_LABELS: Record<string, string> = {
+  idea: "Idea",
+  prototype: "Prototype",
+  functional_mvp: "Functional MVP",
+  tested: "Tested",
+  deployed: "Deployed",
+};
 
-  const milestones = [
-    { name: "Scoping & Threat Model Spec", status: "completed", date: "Week 2" },
-    { name: "Simulation Engine & Telemetry Core", status: "completed", date: "Week 5" },
-    { name: "Interactive Employee Lure Harness", status: "in_progress", date: "Week 8" },
-    { name: "Client Audit & Production Handover", status: "upcoming", date: "Week 10" },
-  ];
+const AVAILABILITY_LABELS: Record<string, string> = {
+  available: "Available for client work",
+  limited: "Limited availability",
+  unavailable: "Not available",
+  unknown: "Availability not declared",
+};
+
+const isWebLink = (value: string | null) => Boolean(value && /^https?:\/\//.test(value));
+
+export default async function StudentDashboardPage({
+  searchParams,
+}: {
+  searchParams: { error?: string; notice?: string };
+}) {
+  const { supabase, user, profile } = await requireRole("student");
+
+  const { data: projects, error } = await supabase
+    .from("student_projects")
+    .select("id, title, summary, domain, technologies, maturity, availability, github_url, demo_url, created_at")
+    .eq("owner_id", user.id)
+    .order("created_at", { ascending: false });
 
   return (
-    <div className="space-y-8">
-      {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-800">
+    <div className="mx-auto max-w-4xl space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex items-center space-x-2 text-xs text-violet-400 font-semibold uppercase tracking-wider mb-1">
-            <Users2 className="h-4 w-4" />
-            <span>{team.name}</span>
-          </div>
-          <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
-            Student Engineering Workspace
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Collaborate with your squad, track sprint deliverables, and review mentor code audits.
-          </p>
+          <h1 className={ui.title}>Welcome, {profile.full_name}</h1>
+          <p className={ui.subtitle}>Projects you add here can be matched to client requests.</p>
         </div>
-
-        <div className="flex items-center space-x-3">
-          <Badge variant="success" className="px-3 py-1 font-semibold text-xs">
-            Active Sprint: Week 6
-          </Badge>
-        </div>
+        <Link href="/student/projects/new" className={ui.primaryButton}>Add project</Link>
       </div>
 
-      {/* Matched Project Hero Card */}
-      <Card className="border-slate-800 bg-slate-900/80 shadow-xl overflow-hidden relative">
-        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-violet-500 via-indigo-500 to-indigo-600" />
-        <CardHeader className="p-6 sm:p-8 border-b border-slate-800/80">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center space-x-2 text-xs text-indigo-400 font-semibold uppercase tracking-wider mb-1">
-                <span>Client Engagement: {matchedProject.organization?.name}</span>
-              </div>
-              <CardTitle className="text-2xl text-white font-bold">
-                {matchedProject.title}
-              </CardTitle>
-              <p className="text-sm text-slate-400 mt-2 max-w-3xl leading-relaxed">
-                {matchedProject.description}
-              </p>
+      {searchParams.error && <p role="alert" className={ui.error}>{searchParams.error}</p>}
+      {searchParams.notice && <p role="status" className={ui.notice}>{searchParams.notice}</p>}
+      {error && <p role="alert" className={ui.error}>Could not load your projects. Please refresh the page.</p>}
+
+      {!error && (!projects || projects.length === 0) && (
+        <div className="rounded-xl border border-dashed border-slate-700 p-10 text-center">
+          <p className="text-slate-300">You have not added a project yet.</p>
+          <p className="mt-1 text-sm text-slate-500">
+            Add one with its technologies and a GitHub link so clients can find it.
+          </p>
+          <Link href="/student/projects/new" className="mt-4 inline-block text-sm text-indigo-400 hover:text-indigo-300">
+            Add your first project
+          </Link>
+        </div>
+      )}
+
+      <ul className="space-y-4">
+        {(projects ?? []).map((project) => (
+          <li key={project.id} className={`${ui.card} space-y-3`}>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <h2 className="text-lg font-semibold text-white">{project.title}</h2>
+              <span className={ui.badge}>{MATURITY_LABELS[project.maturity] ?? project.maturity}</span>
             </div>
-
-            <div className="p-4 rounded-xl bg-violet-950/40 border border-violet-500/30 text-center shrink-0">
-              <span className="text-[11px] font-semibold text-violet-300 uppercase tracking-wider block">
-                Assigned Mentor
-              </span>
-              <span className="text-sm font-bold text-white mt-1 block">
-                {mentor.full_name}
-              </span>
-              <span className="text-[10px] text-slate-400 mt-0.5 block">
-                Cloudflare Principal Architect
-              </span>
-            </div>
-          </div>
-        </CardHeader>
-
-        <CardContent className="p-6 sm:p-8 space-y-6">
-          {/* Milestone Gates */}
-          <div>
-            <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider mb-4">
-              Project Delivery Milestones
-            </h3>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {milestones.map((m, idx) => (
-                <div
-                  key={idx}
-                  className="p-3.5 rounded-lg bg-slate-950/60 border border-slate-800 flex flex-col justify-between"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-[11px] font-mono text-slate-500">
-                      {m.date}
-                    </span>
-                    <Badge
-                      variant={
-                        m.status === "completed"
-                          ? "success"
-                          : m.status === "in_progress"
-                          ? "warning"
-                          : "outline"
-                      }
-                      className="text-[9px] uppercase py-0 px-1.5"
-                    >
-                      {m.status.replace("_", " ")}
-                    </Badge>
-                  </div>
-                  <span className="text-xs font-semibold text-white leading-snug">
-                    {m.name}
-                  </span>
-                </div>
+            <p className="text-sm text-slate-300">{project.summary}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {(project.technologies ?? []).map((tech: string) => (
+                <span key={tech} className="rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-xs text-slate-300">
+                  {tech}
+                </span>
               ))}
             </div>
-          </div>
-
-          {/* Squad Roster */}
-          <div className="pt-4 border-t border-slate-800/80">
-            <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
-              Active Squad Contributors
-            </h3>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {team.members.map((member) => (
-                <div
-                  key={member.id}
-                  className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center space-x-3"
-                >
-                  <div className="h-8 w-8 rounded-full bg-violet-950 border border-violet-700/50 flex items-center justify-center text-xs font-bold text-violet-300">
-                    {member.profile?.full_name.charAt(0)}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-white truncate">
-                      {member.profile?.full_name}
-                    </p>
-                    <Badge variant="outline" className="text-[9px] uppercase py-0 px-1.5 mt-0.5">
-                      {member.role_in_team}
-                    </Badge>
-                  </div>
-                </div>
-              ))}
+            <p className="text-xs text-slate-500">
+              {project.domain ? `${project.domain} · ` : ""}
+              {AVAILABILITY_LABELS[project.availability] ?? project.availability}
+            </p>
+            <div className="flex flex-wrap gap-4 text-sm">
+              {isWebLink(project.github_url) && (
+                <a href={project.github_url} target="_blank" rel="noopener noreferrer"
+                  className="text-indigo-400 hover:text-indigo-300">
+                  GitHub repository
+                </a>
+              )}
+              {isWebLink(project.demo_url) && (
+                <a href={project.demo_url} target="_blank" rel="noopener noreferrer"
+                  className="text-indigo-400 hover:text-indigo-300">
+                  Live demo
+                </a>
+              )}
             </div>
-          </div>
-        </CardContent>
-      </Card>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
