@@ -8,8 +8,8 @@ import {
   type Maturity,
 } from "./engine";
 
-// Callers must confirm the user owns the request before calling this.
-// It uses elevated access so that match rows are written by the server, never by the browser.
+// Callers must confirm the user may act on this request before calling this.
+// It runs with elevated access so match rows are written by the server, never by the browser.
 export async function runMatching(
   requestId: string,
   briefId: string,
@@ -17,7 +17,10 @@ export async function runMatching(
 ): Promise<{ count: number; error?: string }> {
   const service = createServiceClient();
 
-   const { data: projects, error } = await service.from("student_projects").select("*").is("archived_at", null);
+  const { data: projects, error } = await service
+    .from("student_projects")
+    .select("*")
+    .is("archived_at", null);
   if (error) return { count: 0, error: "Could not load student projects." };
   if (!projects || projects.length === 0) return { count: 0 };
 
@@ -61,6 +64,10 @@ export async function runMatching(
     critical_flags: result.criticalFlags,
     completeness: result.completeness,
     scoring_version: result.scoringVersion,
+    // A new run invalidates earlier mentor decisions.
+    mentor_status: "pending",
+    decided_by: null,
+    decided_at: null,
   }));
 
   const { error: saveError } = await service

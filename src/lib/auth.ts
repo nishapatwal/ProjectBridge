@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 
-export type AppRole = "client" | "student";
+export type AppRole = "client" | "student" | "mentor";
 
 export async function requireRole(role: AppRole) {
   const supabase = createClient();
