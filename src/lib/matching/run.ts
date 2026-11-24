@@ -17,7 +17,7 @@ export async function runMatching(
 ): Promise<{ count: number; error?: string }> {
   const service = createServiceClient();
 
-  const { data: projects, error } = await service.from("student_projects").select("*");
+   const { data: projects, error } = await service.from("student_projects").select("*").is("archived_at", null);
   if (error) return { count: 0, error: "Could not load student projects." };
   if (!projects || projects.length === 0) return { count: 0 };
 

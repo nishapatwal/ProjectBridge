@@ -30,6 +30,7 @@ export default async function StudentDashboardPage({
     .from("student_projects")
     .select("id, title, summary, domain, technologies, maturity, availability, github_url, demo_url, created_at")
     .eq("owner_id", user.id)
+    .is("archived_at", null)
     .order("created_at", { ascending: false });
 
   return (
@@ -50,7 +51,7 @@ export default async function StudentDashboardPage({
         <div className="rounded-xl border border-dashed border-slate-700 p-10 text-center">
           <p className="text-slate-300">You have not added a project yet.</p>
           <p className="mt-1 text-sm text-slate-500">
-            Add one with its technologies and a GitHub link so clients can find it.
+            Add one with its technologies and a GitHub or live demo link so clients can find it.
           </p>
           <Link href="/student/projects/new" className="mt-4 inline-block text-sm text-indigo-400 hover:text-indigo-300">
             Add your first project
@@ -59,40 +60,54 @@ export default async function StudentDashboardPage({
       )}
 
       <ul className="space-y-4">
-        {(projects ?? []).map((project) => (
-          <li key={project.id} className={`${ui.card} space-y-3`}>
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <h2 className="text-lg font-semibold text-white">{project.title}</h2>
-              <span className={ui.badge}>{MATURITY_LABELS[project.maturity] ?? project.maturity}</span>
-            </div>
-            <p className="text-sm text-slate-300">{project.summary}</p>
-            <div className="flex flex-wrap gap-1.5">
-              {(project.technologies ?? []).map((tech: string) => (
-                <span key={tech} className="rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-xs text-slate-300">
-                  {tech}
-                </span>
-              ))}
-            </div>
-            <p className="text-xs text-slate-500">
-              {project.domain ? `${project.domain} · ` : ""}
-              {AVAILABILITY_LABELS[project.availability] ?? project.availability}
-            </p>
-            <div className="flex flex-wrap gap-4 text-sm">
-              {isWebLink(project.github_url) && (
-                <a href={project.github_url} target="_blank" rel="noopener noreferrer"
-                  className="text-indigo-400 hover:text-indigo-300">
-                  GitHub repository
-                </a>
+        {(projects ?? []).map((project) => {
+          const hasLink = isWebLink(project.github_url) || isWebLink(project.demo_url);
+          return (
+            <li key={project.id} className={`${ui.card} space-y-3`}>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <h2 className="text-lg font-semibold text-white">{project.title}</h2>
+                <div className="flex items-center gap-3">
+                  <span className={ui.badge}>{MATURITY_LABELS[project.maturity] ?? project.maturity}</span>
+                  <Link href={`/student/projects/${project.id}/edit`} className="text-sm text-indigo-300 hover:text-indigo-200">
+                    Edit
+                  </Link>
+                </div>
+              </div>
+              <p className="text-sm text-slate-300">{project.summary}</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(project.technologies ?? []).map((tech: string) => (
+                  <span key={tech} className="rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-xs text-slate-300">
+                    {tech}
+                  </span>
+                ))}
+              </div>
+              <p className="text-xs text-slate-500">
+                {project.domain ? `${project.domain} · ` : ""}
+                {AVAILABILITY_LABELS[project.availability] ?? project.availability}
+              </p>
+              {hasLink ? (
+                <div className="flex flex-wrap gap-4 text-sm">
+                  {isWebLink(project.github_url) && (
+                    <a href={project.github_url} target="_blank" rel="noopener noreferrer"
+                      className="text-indigo-400 hover:text-indigo-300">
+                      GitHub repository
+                    </a>
+                  )}
+                  {isWebLink(project.demo_url) && (
+                    <a href={project.demo_url} target="_blank" rel="noopener noreferrer"
+                      className="text-indigo-400 hover:text-indigo-300">
+                      Live demo
+                    </a>
+                  )}
+                </div>
+              ) : (
+                <p className="text-sm text-amber-300">
+                  No link yet. Edit this project and add a GitHub or live demo link so it can be reviewed.
+                </p>
               )}
-              {isWebLink(project.demo_url) && (
-                <a href={project.demo_url} target="_blank" rel="noopener noreferrer"
-                  className="text-indigo-400 hover:text-indigo-300">
-                  Live demo
-                </a>
-              )}
-            </div>
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );

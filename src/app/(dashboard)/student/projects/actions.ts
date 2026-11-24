@@ -1,64 +1,18 @@
 "use server";
-
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
+import { splitList, studentProjectSchema, type StudentProjectInput } from "@/lib/student-projects";
 
-function splitList(value: string): string[] {
-  const seen = new Set<string>();
-  const items: string[] = [];
-  for (const raw of value.split(/[\n,;]+/)) {
-    const item = raw.trim();
-    if (item && !seen.has(item.toLowerCase())) {
-      seen.add(item.toLowerCase());
-      items.push(item);
-    }
-  }
-  return items;
-}
+const idSchema = z.string().uuid();
 
-const optionalLink = (pattern: RegExp, message: string) =>
-  z.string().trim().max(300).refine((value) => value === "" || pattern.test(value), message);
-
-const projectSchema = z.object({
-  title: z.string().trim().min(3, "Title needs at least 3 characters").max(150),
-  summary: z.string().trim().min(10, "Summary needs at least 10 characters").max(1000),
-  domain: z.string().trim().max(150),
-  technologies: z.string().trim().min(1, "List at least one technology").max(500),
-  capabilities: z.string().trim().max(1000),
-  maturity: z.enum(["idea", "prototype", "functional_mvp", "tested", "deployed"]),
-  availability: z.enum(["available", "limited", "unavailable", "unknown"]),
-  availableFrom: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a valid date").or(z.literal("")),
-  completedDeliveries: z.string().trim().regex(/^\d{1,2}$/, "Use a whole number").or(z.literal("")),
-  githubUrl: optionalLink(
-    /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/,
-    "Use a link like https://github.com/name/repository",
-  ),
-  demoUrl: optionalLink(/^https?:\/\/\S+$/, "Use a full link starting with http:// or https://"),
-});
-
-export async function createStudentProjectAction(formData: FormData) {
-  const { supabase, user } = await requireRole("student");
-
-  const parsed = projectSchema.safeParse(Object.fromEntries(formData.entries()));
-  if (!parsed.success) {
-    const message = parsed.error.issues.map((issue) => issue.message).join("; ");
-    redirect(`/student/projects/new?error=${encodeURIComponent(message)}`);
-  }
-  const data = parsed.data;
-
-  const technologies = splitList(data.technologies);
-  if (technologies.length === 0) {
-    redirect(`/student/projects/new?error=${encodeURIComponent("List at least one technology")}`);
-  }
-
-  const { error } = await supabase.from("student_projects").insert({
-    owner_id: user.id,
+function buildRow(data: StudentProjectInput, formData: FormData) {
+  return {
     title: data.title,
     summary: data.summary,
     domain: data.domain || null,
-    technologies,
+    technologies: splitList(data.technologies),
     capabilities: splitList(data.capabilities),
     maturity: data.maturity,
     availability: data.availability,
@@ -67,15 +21,83 @@ export async function createStudentProjectAction(formData: FormData) {
     delivery_evidence: formData.get("deliveryEvidence") === "on",
     github_url: data.githubUrl || null,
     demo_url: data.demoUrl || null,
-    is_demo: false,
-  });
+  };
+}
 
-  if (error) {
-    console.error("createStudentProjectAction failed:", error.message);
-    const detail = process.env.NODE_ENV !== "production" ? ` (${error.message})` : "";
-    redirect(`/student/projects/new?error=${encodeURIComponent("Could not save the project. Please try again." + detail)}`);
-  }
+function fail(path: string, message: string): never {
+  redirect(`${path}?error=${encodeURIComponent(message)}`);
+}
+
+function saveError(path: string, label: string, reason: string): never {
+  console.error(`${label} failed:`, reason);
+  const detail = process.env.NODE_ENV !== "production" ? ` (${reason})` : "";
+  return fail(path, "Could not save the project. Please try again." + detail);
+}
+
+export async function createStudentProjectAction(formData: FormData) {
+  const { supabase, user } = await requireRole("student");
+  const path = "/student/projects/new";
+
+  const parsed = studentProjectSchema.safeParse(Object.fromEntries(formData.entries()));
+  if (!parsed.success) fail(path, parsed.error.issues.map((issue) => issue.message).join("; "));
+
+  const row = buildRow(parsed.data, formData);
+  if (row.technologies.length === 0) fail(path, "List at least one technology");
+
+  const { error } = await supabase
+    .from("student_projects")
+    .insert({ owner_id: user.id, ...row, is_demo: false });
+  if (error) saveError(path, "createStudentProjectAction", error.message);
 
   revalidatePath("/student/dashboard");
   redirect(`/student/dashboard?notice=${encodeURIComponent("Project added.")}`);
+}
+
+export async function updateStudentProjectAction(formData: FormData) {
+  const { supabase, user } = await requireRole("student");
+
+  const id = idSchema.safeParse(formData.get("projectId"));
+  if (!id.success) redirect("/student/dashboard");
+  const path = `/student/projects/${id.data}/edit`;
+
+  const parsed = studentProjectSchema.safeParse(Object.fromEntries(formData.entries()));
+  if (!parsed.success) fail(path, parsed.error.issues.map((issue) => issue.message).join("; "));
+
+  const row = buildRow(parsed.data, formData);
+  if (row.technologies.length === 0) fail(path, "List at least one technology");
+
+  const { data, error } = await supabase
+    .from("student_projects")
+    .update({ ...row, updated_at: new Date().toISOString() })
+    .eq("id", id.data)
+    .eq("owner_id", user.id)
+    .is("archived_at", null)
+    .select("id");
+  if (error || !data || data.length === 0) {
+    saveError(path, "updateStudentProjectAction", error?.message ?? "no row was updated");
+  }
+
+  revalidatePath("/student/dashboard");
+  redirect(`/student/dashboard?notice=${encodeURIComponent("Project updated.")}`);
+}
+
+export async function archiveStudentProjectAction(formData: FormData) {
+  const { supabase, user } = await requireRole("student");
+
+  const id = idSchema.safeParse(formData.get("projectId"));
+  if (!id.success) redirect("/student/dashboard");
+
+  const { data, error } = await supabase
+    .from("student_projects")
+    .update({ archived_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .eq("id", id.data)
+    .eq("owner_id", user.id)
+    .select("id");
+  if (error || !data || data.length === 0) {
+    console.error("archiveStudentProjectAction failed:", error?.message ?? "no row was updated");
+    redirect(`/student/dashboard?error=${encodeURIComponent("Could not archive the project. Please try again.")}`);
+  }
+
+  revalidatePath("/student/dashboard");
+  redirect(`/student/dashboard?notice=${encodeURIComponent("Project archived. It will no longer appear in matching.")}`);
 }
