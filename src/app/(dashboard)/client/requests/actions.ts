@@ -41,6 +41,24 @@ export async function createRequestAction(formData: FormData) {
     redirect(`/client/requests/new?error=${encodeURIComponent("Could not save the request. Please try again.")}`);
   }
 
+  const { error: versionError } = await supabase
+    .from("client_request_versions")
+    .insert({
+      client_request_id: request.id,
+      version: 1,
+      created_by: user.id,
+      snapshot: {
+        title: intake.title,
+        raw_problem_description: intake.problem,
+        intake,
+        deadline: intake.deadline ?? null,
+        budget_note: intake.budget ?? null,
+      },
+    });
+  if (versionError) {
+    redirect(`/client/requests/${request.id}?error=${encodeURIComponent("The request was saved, but its history snapshot could not be created.")}`);
+  }
+
   const generated = await generateBrief(intake);
   const { error: briefError } = await supabase.from("project_briefs").insert({
     client_request_id: request.id,
@@ -177,7 +195,7 @@ export async function updateRequestDetailsAction(formData: FormData) {
 
   const { data: owned } = await supabase
     .from("client_requests")
-    .select("id, status")
+    .select("id, status, intake")
     .eq("id", id.data)
     .eq("created_by", user.id)
     .maybeSingle();
@@ -185,6 +203,15 @@ export async function updateRequestDetailsAction(formData: FormData) {
   if (owned.status === "closed") {
     redirect(`${path}?error=${encodeURIComponent("This request was withdrawn and can no longer be changed.")}`);
   }
+  const { data: latestBrief } = await supabase
+    .from("project_briefs")
+    .select("version, content")
+    .eq("client_request_id", id.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const latestBriefParsed = latestBrief ? briefSchema.safeParse(latestBrief.content) : null;
+  const resubmittedStatus = "submitted";
 
   const { data: updated, error } = await createServiceClient()
     .from("client_requests")
@@ -193,6 +220,14 @@ export async function updateRequestDetailsAction(formData: FormData) {
       raw_problem_description: problem,
       deadline: deadline || null,
       budget_note: budget || null,
+      status: resubmittedStatus,
+      intake: {
+        ...((owned.intake && typeof owned.intake === "object") ? owned.intake : {}),
+        title,
+        problem,
+        deadline: deadline || undefined,
+        budget: budget || undefined,
+      },
       updated_at: new Date().toISOString(),
     })
     .eq("id", id.data)
@@ -204,6 +239,63 @@ export async function updateRequestDetailsAction(formData: FormData) {
     console.error("updateRequestDetailsAction failed:", reason);
     const detail = process.env.NODE_ENV !== "production" ? ` (${reason})` : "";
     redirect(`${editPath}&error=${encodeURIComponent("Could not save your changes. Please try again." + detail)}`);
+  }
+
+  const { data: latestVersion, error: historyError } = await supabase
+    .from("client_request_versions")
+    .select("version")
+    .eq("client_request_id", id.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (historyError) {
+    redirect(`${editPath}&error=${encodeURIComponent("Your changes were saved, but request history could not be loaded.")}`);
+  }
+
+  const currentIntake = {
+    ...((owned.intake && typeof owned.intake === "object") ? owned.intake : {}),
+    title,
+    problem,
+    deadline: deadline || undefined,
+    budget: budget || undefined,
+  };
+  const { error: versionError } = await supabase.from("client_request_versions").insert({
+    client_request_id: id.data,
+    version: (latestVersion?.version ?? 0) + 1,
+    created_by: user.id,
+    snapshot: {
+      title,
+      raw_problem_description: problem,
+      intake: currentIntake,
+      deadline: deadline || null,
+      budget_note: budget || null,
+    },
+  });
+  if (versionError) {
+    redirect(`${editPath}&error=${encodeURIComponent("Your changes were saved, but request history could not be recorded.")}`);
+  }
+
+  if (latestBrief && latestBriefParsed?.success) {
+    const previousBrief = latestBriefParsed.data;
+    const nextBrief = {
+      ...previousBrief,
+      title,
+      problemSummary: problem.slice(0, 3000),
+      deadline: deadline || null,
+      budget: budget || null,
+      timeline: deadline ? `Needed by ${deadline}` : previousBrief.timeline,
+    };
+    const { error: briefVersionError } = await supabase.from("project_briefs").insert({
+      client_request_id: id.data,
+      version: latestBrief.version + 1,
+      content: nextBrief,
+      source: "manual",
+      approval_status: "draft",
+      created_by: user.id,
+    });
+    if (briefVersionError) {
+      redirect(`${editPath}&error=${encodeURIComponent("Your request was saved, but its new brief draft could not be created. The earlier brief remains preserved.")}`);
+    }
   }
 
   revalidatePath(path);

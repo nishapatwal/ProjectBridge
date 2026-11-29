@@ -1,6 +1,7 @@
 import { createServerClient, type CookieOptions } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { UserRole } from "@/types";
+import { isUserRole, type UserRole } from "@/types";
+import { getAuthMode } from "@/lib/auth-config";
 
 export async function updateSession(request: NextRequest) {
   let response = NextResponse.next({
@@ -9,13 +10,9 @@ export async function updateSession(request: NextRequest) {
     },
   });
 
+  const authMode = getAuthMode();
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  const isConfigured =
-    supabaseUrl &&
-    !supabaseUrl.includes("your-project-id") &&
-    supabaseAnonKey &&
-    !supabaseAnonKey.includes("your-anon-or-publishable-key");
 
   const pathname = request.nextUrl.pathname;
   const isClientRoute = pathname.startsWith("/client");
@@ -25,11 +22,10 @@ export async function updateSession(request: NextRequest) {
   const isAuthRoute = pathname === "/login" || pathname === "/signup";
 
   // Check demo session cookie for local demo testing
-  const demoRoleCookie = request.cookies.get("pb_demo_role")?.value as
-    | UserRole
-    | undefined;
+  const cookieRole = request.cookies.get("pb_demo_role")?.value;
+  const demoRoleCookie: UserRole | undefined = isUserRole(cookieRole) ? cookieRole : undefined;
 
-  if (!isConfigured) {
+  if (authMode === "demo") {
     // Running in Demo Mode
     if (isProtectedRoute) {
       if (!demoRoleCookie) {
@@ -56,6 +52,18 @@ export async function updateSession(request: NextRequest) {
     }
 
     return response;
+  }
+
+  if (authMode === "unconfigured") {
+    if (isProtectedRoute) {
+      return NextResponse.redirect(new URL("/access-denied", request.url));
+    }
+    return response;
+  }
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return isProtectedRoute
+      ? NextResponse.redirect(new URL("/access-denied", request.url))
+      : response;
   }
 
   // Supabase live session evaluation
@@ -97,15 +105,16 @@ export async function updateSession(request: NextRequest) {
     }
 
     // Fetch user profile role from protected profiles table
-    const { data: profile } = await supabase
+    const { data: profile, error: profileError } = await supabase
       .from("profiles")
       .select("role")
       .eq("id", user.id)
       .single();
 
-    const userRole = (profile?.role ||
-      user.user_metadata?.role ||
-      "student") as UserRole;
+    if (profileError || !profile || !isUserRole(profile.role)) {
+      return NextResponse.redirect(new URL("/access-denied", request.url));
+    }
+    const userRole = profile.role;
 
     if (isClientRoute && userRole !== "client") {
       return NextResponse.redirect(new URL("/access-denied", request.url));
@@ -119,13 +128,16 @@ export async function updateSession(request: NextRequest) {
   }
 
   if (isAuthRoute && user) {
-    const { data: profile } = await supabase
+    const { data: profile, error: profileError } = await supabase
       .from("profiles")
       .select("role")
       .eq("id", user.id)
       .single();
 
-    const userRole = profile?.role || "student";
+    if (profileError || !profile || !isUserRole(profile.role)) {
+      return NextResponse.redirect(new URL("/access-denied", request.url));
+    }
+    const userRole = profile.role;
     return NextResponse.redirect(new URL(`/${userRole}/dashboard`, request.url));
   }
 

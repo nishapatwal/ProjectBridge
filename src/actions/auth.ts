@@ -4,7 +4,8 @@ import { z } from "zod";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import { UserRole } from "@/types";
+import { isUserRole, type UserRole } from "@/types";
+import { getAuthMode } from "@/lib/auth-config";
 
 const signUpSchema = z.object({
   email: z.string().email("Please provide a valid email address."),
@@ -23,16 +24,23 @@ const signInSchema = z.object({
   password: z.string().min(1, "Password is required."),
 });
 
-function isConfiguredSupabase(): boolean {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  return Boolean(
-    url &&
-      !url.includes("your-project-id") &&
-      key &&
-      !key.includes("your-anon-or-publishable-key")
-  );
-}
+const DEMO_USERS: Record<string, { password: string; role: UserRole; fullName: string }> = {
+  "sarah.jenkins@cybershield.demo": {
+    password: "ClientDemo2026!",
+    role: "client",
+    fullName: "Sarah Jenkins",
+  },
+  "alex.rivera@student.demo": {
+    password: "StudentDemo2026!",
+    role: "student",
+    fullName: "Alex Rivera",
+  },
+  "marcus.vance@mentor.demo": {
+    password: "MentorDemo2026!",
+    role: "mentor",
+    fullName: "Marcus Vance",
+  },
+};
 
 export interface AuthActionResult {
   success?: boolean;
@@ -59,7 +67,12 @@ export async function signUpAction(
 
   const { email, password, full_name, role } = parsed.data;
 
-  if (!isConfiguredSupabase()) {
+  const authMode = getAuthMode();
+  if (authMode === "unconfigured") {
+    return { error: "Authentication is not configured. Contact the application administrator." };
+  }
+
+  if (authMode === "demo") {
     // Demo Mode Registration
     const cookieStore = cookies();
     cookieStore.set("pb_demo_role", role, { path: "/", httpOnly: true });
@@ -110,28 +123,24 @@ export async function signInAction(
 
   const { email, password } = parsed.data;
 
-  if (!isConfiguredSupabase()) {
-    // Demo Mode Sign-in Matching
-    let matchedRole: UserRole = "student";
-    let matchedName = "Demo Student";
+  const authMode = getAuthMode();
+  if (authMode === "unconfigured") {
+    return { error: "Authentication is not configured. Contact the application administrator." };
+  }
 
-    if (email.includes("client") || email.includes("cybershield") || email.includes("finflow")) {
-      matchedRole = "client";
-      matchedName = "Sarah Jenkins";
-    } else if (email.includes("mentor") || email.includes("vance")) {
-      matchedRole = "mentor";
-      matchedName = "Marcus Vance";
-    } else {
-      matchedRole = "student";
-      matchedName = "Alex Rivera";
+  if (authMode === "demo") {
+    // Demo Mode Sign-in Matching
+    const demoUser = DEMO_USERS[email.toLowerCase()];
+    if (!demoUser || demoUser.password !== password) {
+      return { error: "Invalid demo email or password." };
     }
 
     const cookieStore = cookies();
-    cookieStore.set("pb_demo_role", matchedRole, { path: "/", httpOnly: true });
-    cookieStore.set("pb_demo_name", matchedName, { path: "/", httpOnly: true });
-    cookieStore.set("pb_demo_email", email, { path: "/", httpOnly: true });
+    cookieStore.set("pb_demo_role", demoUser.role, { path: "/", httpOnly: true, sameSite: "lax" });
+    cookieStore.set("pb_demo_name", demoUser.fullName, { path: "/", httpOnly: true, sameSite: "lax" });
+    cookieStore.set("pb_demo_email", email, { path: "/", httpOnly: true, sameSite: "lax" });
 
-    redirect(`/${matchedRole}/dashboard`);
+    redirect(`/${demoUser.role}/dashboard`);
   }
 
   const supabase = createClient();
@@ -149,15 +158,18 @@ export async function signInAction(
   }
 
   // Retrieve user role from protected profiles table
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from("profiles")
     .select("role")
     .eq("id", data.user.id)
     .single();
 
-  const userRole = (profile?.role || data.user.user_metadata?.role || "student") as UserRole;
+  if (profileError || !profile || !isUserRole(profile.role)) {
+    await supabase.auth.signOut();
+    return { error: "Your account profile is unavailable. Contact the application administrator." };
+  }
 
-  redirect(`/${userRole}/dashboard`);
+  redirect(`/${profile.role}/dashboard`);
 }
 
 export async function signOutAction() {
@@ -166,7 +178,7 @@ export async function signOutAction() {
   cookieStore.delete("pb_demo_name");
   cookieStore.delete("pb_demo_email");
 
-  if (isConfiguredSupabase()) {
+  if (getAuthMode() === "supabase") {
     const supabase = createClient();
     await supabase.auth.signOut();
   }

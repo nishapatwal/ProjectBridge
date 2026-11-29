@@ -2,7 +2,8 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { DashboardLayoutClient } from "@/components/layout/dashboard-layout";
-import { UserRole } from "@/types";
+import { isUserRole } from "@/types";
+import { getAuthMode } from "@/lib/auth-config";
 
 export default async function StudentLayout({
   children,
@@ -10,16 +11,13 @@ export default async function StudentLayout({
   children: React.ReactNode;
 }) {
   const cookieStore = cookies();
-  const demoRole = cookieStore.get("pb_demo_role")?.value as UserRole | undefined;
+  const roleCookie = cookieStore.get("pb_demo_role")?.value;
+  const demoRole = isUserRole(roleCookie) ? roleCookie : undefined;
   const demoName = cookieStore.get("pb_demo_name")?.value || "Alex Rivera (Demo)";
   const demoEmail = cookieStore.get("pb_demo_email")?.value || "alex.rivera@student.demo";
 
-  const isConfigured = Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      !process.env.NEXT_PUBLIC_SUPABASE_URL.includes("your-project-id")
-  );
-
-  if (!isConfigured) {
+  const authMode = getAuthMode();
+  if (authMode === "demo") {
     if (!demoRole) {
       redirect("/login?next=/student/dashboard");
     }
@@ -37,6 +35,7 @@ export default async function StudentLayout({
       </DashboardLayoutClient>
     );
   }
+  if (authMode === "unconfigured") redirect("/access-denied");
 
   const supabase = createClient();
   const {
@@ -53,8 +52,7 @@ export default async function StudentLayout({
     .eq("id", user.id)
     .single();
 
-  const userRole = (profile?.role || user.user_metadata?.role) as UserRole;
-  if (userRole !== "student") {
+  if (!profile || profile.role !== "student") {
     redirect("/access-denied");
   }
 

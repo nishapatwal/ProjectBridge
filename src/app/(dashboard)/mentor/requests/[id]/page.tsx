@@ -2,13 +2,22 @@ import { notFound } from "next/navigation";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
-import { ui, statusLabel } from "@/lib/ui";
+import { formatDate, formatDateTime, ui, statusLabel } from "@/lib/ui";
 import {
   claimRequestAction,
   decideMatchAction,
-  returnForClarificationAction,
+  decideRequestAction,
+  analyzeRequestAction,
+  analyzeMatchesAction,
+  discoverRepositoriesAction,
   runMatchingAction,
 } from "../actions";
+import { getGitHubEvidence, type GitHubRepository } from "@/lib/github";
+import {
+  matchExplanationSchema,
+  repositoryRecommendationSchema,
+  requestAnalysisSchema,
+} from "@/lib/mentor/analysis";
 
 const CRITERION_LABELS: Record<string, string> = {
   technology: "Technology compatibility",
@@ -36,12 +45,24 @@ type StoredCriterion = {
 };
 
 type ProjectInfo = {
+  owner_id: string | null;
+  title: string;
+  domain: string | null;
+  capabilities: string[] | null;
   summary: string;
   technologies: string[] | null;
   maturity: string;
   github_url: string | null;
   demo_url: string | null;
   is_demo: boolean;
+};
+
+type StoredReview = {
+  id: string;
+  event_type: string;
+  feedback: string | null;
+  payload: Record<string, unknown>;
+  created_at: string;
 };
 
 function Bullets({ title, items, tone }: { title: string; items?: string[]; tone: string }) {
@@ -72,7 +93,7 @@ export default async function MentorRequestPage({
 
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, title, status, assigned_mentor_id, mentor_note")
+    .select("id, title, status, assigned_mentor_id, mentor_note, raw_problem_description, intake, deadline, budget_note, created_at, updated_at")
     .eq("id", params.id)
     .maybeSingle();
   if (!request) notFound();
@@ -90,6 +111,29 @@ export default async function MentorRequestPage({
     .maybeSingle();
   const brief = briefRow ? briefSchema.safeParse(briefRow.content) : null;
 
+  const [{ data: latestBrief }, { data: requestVersions }, { data: reviewRows }] = await Promise.all([
+    supabase
+      .from("project_briefs")
+      .select("version, content, source, approval_status, created_at")
+      .eq("client_request_id", request.id)
+      .order("version", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from("client_request_versions")
+      .select("version, snapshot, created_at")
+      .eq("client_request_id", request.id)
+      .order("version", { ascending: false })
+      .limit(10),
+    supabase
+      .from("mentor_request_reviews")
+      .select("id, event_type, feedback, payload, created_at")
+      .eq("client_request_id", request.id)
+      .order("created_at", { ascending: false })
+      .limit(20),
+  ]);
+  const reviews = (reviewRows ?? []) as StoredReview[];
+
   const { data: matchRows } = await supabase.from("match_results").select("*").eq("client_request_id", request.id);
 
   const matches = [...(matchRows ?? [])].sort((a, b) => {
@@ -103,12 +147,31 @@ export default async function MentorRequestPage({
   const { data: projectRows } = projectIds.length
     ? await supabase
         .from("student_projects")
-        .select("id, summary, technologies, maturity, github_url, demo_url, is_demo")
+        .select("id, owner_id, title, domain, capabilities, summary, technologies, maturity, github_url, demo_url, is_demo")
         .in("id", projectIds)
     : { data: [] };
-  const projectById = new Map<string, ProjectInfo>(
-    (projectRows ?? []).map((row): [string, ProjectInfo] => [row.id, row]),
+  const orderedProjectRows = [...(projectRows ?? [])].sort(
+    (a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id),
   );
+  const projectById = new Map<string, ProjectInfo>(
+    orderedProjectRows.map((row): [string, ProjectInfo] => [row.id, row]),
+  );
+
+  const ownerIds = Array.from(new Set((projectRows ?? []).flatMap((project) => project.owner_id ? [project.owner_id] : [])));
+  const { data: profiles } = ownerIds.length
+    ? await supabase.from("profiles").select("id, full_name").in("id", ownerIds)
+    : { data: [] };
+  const { data: studentProfiles } = ownerIds.length
+    ? await supabase.from("student_profiles").select("profile_id, university, major, skills, bio").in("profile_id", ownerIds)
+    : { data: [] };
+  const profileById = new Map((profiles ?? []).map((profile) => [profile.id, profile.full_name]));
+  const studentProfileById = new Map((studentProfiles ?? []).map((profile) => [profile.profile_id, profile]));
+  const githubEvidence = new Map<string, GitHubRepository | string>();
+  await Promise.all(orderedProjectRows.slice(0, 5).map(async (project) => {
+    if (!project.github_url || project.is_demo) return;
+    const result = await getGitHubEvidence(project.github_url);
+    githubEvidence.set(project.id, result.ok ? result.data : result.error);
+  }));
 
   const shortlist = matches.filter((match) => match.classification !== "critical_gap").slice(0, 3);
   const shortlistIds = new Set(shortlist.map((match) => match.id));
@@ -122,6 +185,7 @@ export default async function MentorRequestPage({
     };
     const badge = CLASS_STYLES[match.classification] ?? CLASS_STYLES.weak;
     const project = projectById.get(match.student_project_id);
+    const github = githubEvidence.get(match.student_project_id);
 
     return (
       <article key={match.id} className={`${ui.card} space-y-4`}>
@@ -142,6 +206,17 @@ export default async function MentorRequestPage({
         {project && (
           <div className="space-y-2 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-sm">
             {project.is_demo && <p className="text-xs text-amber-300">Sample project, not a real student submission.</p>}
+            <p className="font-medium text-white">{project.owner_id ? profileById.get(project.owner_id) ?? "Student profile unavailable" : "Sample project"}</p>
+            {project.owner_id && studentProfileById.get(project.owner_id) && (
+              <p className="text-xs text-slate-400">
+                {[studentProfileById.get(project.owner_id)?.university, studentProfileById.get(project.owner_id)?.major]
+                  .filter(Boolean).join(" · ")}
+              </p>
+            )}
+            {project.owner_id && studentProfileById.get(project.owner_id)?.bio && (
+              <p className="text-xs text-slate-400">{studentProfileById.get(project.owner_id)?.bio}</p>
+            )}
+            {project.domain && <p className="text-xs text-slate-400">Domain: {project.domain}</p>}
             <p className="text-slate-300">{project.summary}</p>
             <div className="flex flex-wrap gap-1.5">
               {(project.technologies ?? []).map((tech) => (
@@ -151,6 +226,9 @@ export default async function MentorRequestPage({
               ))}
             </div>
             <p className="text-xs text-slate-500">Self-reported stage: {project.maturity.replace("_", " ")}</p>
+            {project.capabilities && project.capabilities.length > 0 && (
+              <p className="text-xs text-slate-400">Listed capabilities: {project.capabilities.join(", ")}</p>
+            )}
             <div className="flex flex-wrap gap-4">
               {isWebLink(project.github_url) && (
                 <a href={project.github_url ?? ""} target="_blank" rel="noopener noreferrer"
@@ -168,6 +246,21 @@ export default async function MentorRequestPage({
                 <span className="text-xs text-amber-300">No link provided.</span>
               )}
             </div>
+            {github && typeof github !== "string" && (
+              <div className="border-t border-slate-800 pt-2 text-xs text-slate-300">
+                <p className="font-medium text-emerald-300">Live GitHub evidence · {github.full_name}</p>
+                <p>{github.description ?? "No repository description"} · {github.language ?? "Language not reported"} · {github.stargazers_count} stars</p>
+                <p>Languages: {Object.keys(github.languages).join(", ") || "Unavailable"}</p>
+                {github.topics.length > 0 && <p>Topics: {github.topics.join(", ")}</p>}
+                <p>Last repository update: {formatDate(github.updated_at)}</p>
+                {github.readmeExcerpt ? (
+                  <details><summary className="cursor-pointer text-xs text-indigo-300">README excerpt</summary>
+                    <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap text-xs text-slate-400">{github.readmeExcerpt}</pre>
+                  </details>
+                ) : <p className="text-amber-300">README content unavailable.</p>}
+              </div>
+            )}
+            {typeof github === "string" && <p className="text-xs text-amber-300">GitHub evidence unavailable: {github}</p>}
           </div>
         )}
 
@@ -208,7 +301,9 @@ export default async function MentorRequestPage({
 
         {match.mentor_status !== "pending" ? (
           <p className="text-sm text-slate-300">Your decision: {match.mentor_status}</p>
-        ) : isMine && open && match.classification !== "critical_gap" ? (
+        ) : isMine && open && latestBrief?.approval_status === "approved" && brief?.success
+          && !["rejected", "revision_requested"].includes(request.status)
+          && match.classification !== "critical_gap" ? (
           <div className="flex flex-wrap gap-3">
             {(["approved", "rejected"] as const).map((decision) => (
               <form key={decision} action={decideMatchAction}>
@@ -247,51 +342,222 @@ export default async function MentorRequestPage({
         <p className="text-sm text-slate-400">This request is assigned to another mentor.</p>
       )}
 
-      <section className={`${ui.card} space-y-2`}>
-        <h2 className="text-lg font-semibold text-white">Approved brief</h2>
-        {!brief && <p className="text-sm text-slate-400">The client has not approved a brief yet.</p>}
-        {brief && !brief.success && <p className="text-sm text-red-300">The approved brief could not be read.</p>}
-        {brief?.success && (
-          <div className="space-y-2 text-sm text-slate-300">
-            <p className="whitespace-pre-wrap">{brief.data.problemSummary}</p>
-            <p><span className="text-slate-500">Domain:</span> {brief.data.domain ?? "unknown"}</p>
-            <p><span className="text-slate-500">Deadline:</span> {brief.data.deadline ?? "none given"}</p>
-            <p><span className="text-slate-500">Intended use:</span> {brief.data.intendedUse}</p>
-            <p><span className="text-slate-500">Required technologies:</span>{" "}
-              {brief.data.requiredTechnologies.join(", ") || "none stated"}</p>
-            <p><span className="text-slate-500">Keywords:</span> {brief.data.keywords.join(", ") || "none"}</p>
-          </div>
-        )}
+      <section className={`${ui.card} space-y-4`}>
+        <div>
+          <h2 className="text-lg font-semibold text-white">Client submission</h2>
+          <p className={ui.hint}>Submitted {formatDate(request.created_at)} · Last changed {formatDate(request.updated_at)}</p>
+        </div>
+        <div className="space-y-3 text-sm text-slate-300">
+          <div><p className={ui.label}>Problem statement</p><p className="whitespace-pre-wrap">{request.raw_problem_description}</p></div>
+          {(() => {
+            const intake = request.intake && typeof request.intake === "object" ? request.intake as Record<string, unknown> : {};
+            const sections: Array<[string, unknown]> = [
+              ["Organization", intake.organizationName], ["Industry / domain", intake.industry],
+              ["Desired outcome", intake.desiredOutcome], ["Target users", intake.usersAffected],
+              ["Success criteria", intake.successCriteria], ["Required technologies", intake.technologies],
+              ["Integrations", intake.integrations], ["Constraints and security notes", intake.securityNotes],
+            ];
+            return <dl className="grid gap-3 sm:grid-cols-2">{sections.map(([label, value]) => value ? (
+              <div key={label}><dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</dt><dd className="mt-1 whitespace-pre-wrap">{String(value)}</dd></div>
+            ) : null)}</dl>;
+          })()}
+          <p><span className="text-slate-500">Deadline:</span> {formatDate(request.deadline)}</p>
+          <p><span className="text-slate-500">Budget:</span> {request.budget_note ?? "Not provided"}</p>
+        </div>
       </section>
 
-      {isMine && open && (
-        <div className="space-y-4">
-          {brief?.success && (
-            <form action={runMatchingAction}>
-              <input type="hidden" name="requestId" value={request.id} />
-              <button type="submit" className={ui.secondaryButton}>
-                {matches.length > 0 ? "Re-run matching" : "Run matching"}
-              </button>
-              <p className={ui.hint}>Re-running includes newly added student projects and resets your decisions.</p>
-            </form>
-          )}
-
-          <details className={ui.card}>
-            <summary className="cursor-pointer text-sm text-amber-300">Return to client for clarification</summary>
-            <form action={returnForClarificationAction} className="mt-4 space-y-3">
-              <input type="hidden" name="requestId" value={request.id} />
-              <label htmlFor="note" className={ui.label}>What should the client clarify?</label>
-              <textarea id="note" name="note" required minLength={10} maxLength={1000} rows={3} className={ui.input} />
-              <button type="submit" className={ui.primaryButton}>Return request</button>
-            </form>
-          </details>
-        </div>
+      {requestVersions && requestVersions.length > 0 && (
+        <details className={ui.card}>
+          <summary className="cursor-pointer text-sm font-semibold text-white">Submission history ({requestVersions.length} recent versions)</summary>
+          <ol className="mt-4 space-y-3">
+            {requestVersions.map((version) => {
+              const snapshot = version.snapshot as { title?: string; raw_problem_description?: string };
+              return <li key={version.version} className="border-l border-slate-700 pl-3">
+                <p className="text-sm font-medium text-slate-200">Version {version.version}: {snapshot.title ?? "Request"}</p>
+                <p className="text-xs text-slate-500">Saved {formatDate(version.created_at)}</p>
+                <p className="mt-1 whitespace-pre-wrap text-sm text-slate-400">{snapshot.raw_problem_description}</p>
+              </li>;
+            })}
+          </ol>
+        </details>
       )}
 
-      {request.status === "needs_clarification" && request.mentor_note && (
-        <p className="whitespace-pre-wrap rounded-md border border-amber-500/30 bg-amber-950/30 p-3 text-sm text-amber-200">
-          Waiting for the client. Your note: {request.mentor_note}
-        </p>
+      <section className={`${ui.card} space-y-2`}>
+        <h2 className="text-lg font-semibold text-white">Latest structured brief</h2>
+        {!latestBrief && <p className="text-sm text-slate-400">No structured brief is saved yet.</p>}
+        {latestBrief && <p className="text-xs text-slate-500">Version {latestBrief.version} · {statusLabel(latestBrief.approval_status)} · {latestBrief.source}</p>}
+        {latestBrief && !briefSchema.safeParse(latestBrief.content).success && <p className="text-sm text-red-300">The latest brief could not be validated.</p>}
+        {latestBrief && briefSchema.safeParse(latestBrief.content).success && (
+          <div className="space-y-2 text-sm text-slate-300">
+            {(() => {
+              const parsed = briefSchema.parse(latestBrief.content);
+              return <>
+                <p className="whitespace-pre-wrap">{parsed.problemSummary}</p>
+                <p><span className="text-slate-500">Domain:</span> {parsed.domain ?? "unknown"}</p>
+                <p><span className="text-slate-500">Deadline:</span> {parsed.deadline ?? "none given"}</p>
+                <p><span className="text-slate-500">Budget:</span> {parsed.budget ?? "not provided"}</p>
+                <p><span className="text-slate-500">Timeline:</span> {parsed.timeline ?? "not provided"}</p>
+                <p><span className="text-slate-500">Intended use:</span> {parsed.intendedUse}</p>
+                <p><span className="text-slate-500">Required technologies:</span> {parsed.requiredTechnologies.join(", ") || "none stated"}</p>
+                <p><span className="text-slate-500">Preferred technologies:</span> {parsed.preferredTechnologies.join(", ") || "none stated"}</p>
+                <p><span className="text-slate-500">Keywords:</span> {parsed.keywords.join(", ") || "none"}</p>
+                <div className="grid gap-3 pt-2 sm:grid-cols-2">
+                  {([
+                    ["Target users", parsed.targetUsers],
+                    ["Business goals", parsed.businessGoals],
+                    ["Functional requirements", parsed.functionalRequirements],
+                    ["Non-functional requirements", parsed.nonFunctionalRequirements],
+                    ["Constraints", parsed.constraints],
+                    ["Integrations", parsed.integrations],
+                    ["Success criteria", parsed.successCriteria],
+                    ["Acceptance criteria", parsed.acceptanceCriteria],
+                    ["Assumptions", parsed.assumptions],
+                    ["Missing information", parsed.missingInformation],
+                    ["Clarification questions", parsed.clarificationQuestions],
+                    ["Risks", parsed.risks],
+                  ] as Array<[string, string[]]>).map(([label, items]) => (
+                    <Bullets key={label} title={label} items={items} tone="text-slate-400" />
+                  ))}
+                </div>
+              </>;
+            })()}
+          </div>
+        )}
+        {latestBrief?.approval_status !== "approved" && <p className="text-xs text-amber-300">Client approval of the latest brief is required before deterministic matching can run.</p>}
+      </section>
+
+      {isMine && open && latestBrief?.approval_status === "approved" && brief?.success && (
+        <form action={runMatchingAction} className={`${ui.card} space-y-2`}>
+          <input type="hidden" name="requestId" value={request.id} />
+          <h2 className="text-lg font-semibold text-white">Student project matching</h2>
+          <p className={ui.subtitle}>The existing deterministic engine ranks current, unarchived student projects and keeps critical gaps visible.</p>
+          <button type="submit" className={ui.secondaryButton}>
+            {matches.length > 0 ? "Re-run matching" : "Find student project matches"}
+          </button>
+          {matches.length > 0 && <p className={ui.hint}>Re-running recalculates scores and resets match decisions.</p>}
+        </form>
+      )}
+
+      {isMine && open && (
+        <section className={`${ui.card} space-y-4`}>
+          <div><h2 className="text-lg font-semibold text-white">Mentor analysis</h2><p className={ui.subtitle}>Gemini assists with analysis; you make every decision.</p></div>
+          <div className="flex flex-wrap gap-3">
+            <form action={analyzeRequestAction}><input type="hidden" name="requestId" value={request.id} /><button type="submit" className={ui.secondaryButton}>Analyze project with Gemini</button></form>
+            <form action={discoverRepositoriesAction}><input type="hidden" name="requestId" value={request.id} /><button type="submit" className={ui.secondaryButton}>Find open-source resources</button></form>
+            {matches.length > 0 && <form action={analyzeMatchesAction}><input type="hidden" name="requestId" value={request.id} /><button type="submit" className={ui.secondaryButton}>Explain matches with Gemini</button></form>}
+          </div>
+          <p className={ui.hint}>Analysis uses the configured GEMINI_API_KEY. Missing configuration or API errors are shown without fabricated results.</p>
+        </section>
+      )}
+
+      {reviews.filter((review) => review.event_type === "analysis").map((review) => {
+        const kind = review.payload.kind;
+        if (kind === "request_analysis") {
+          const parsedAnalysis = requestAnalysisSchema.safeParse(review.payload.analysis);
+          if (!parsedAnalysis.success) {
+            return <p key={review.id} role="alert" className={ui.error}>Stored Gemini analysis failed validation and cannot be displayed.</p>;
+          }
+          const analysis = parsedAnalysis.data;
+          return <section key={review.id} className={`${ui.card} space-y-3`}>
+            <h2 className="text-lg font-semibold text-white">Gemini project analysis</h2>
+            <p className={ui.hint}>Generated {formatDateTime(review.created_at)} · Advisory only</p>
+            <p className="text-sm text-slate-300">{String(analysis.problem ?? "")}</p>
+            <p className="text-sm text-slate-300"><span className="text-slate-500">Feasibility:</span> {String(analysis.feasibility)} — {String(analysis.feasibilityRationale)}</p>
+            <p className="text-sm text-slate-300"><span className="text-slate-500">Complexity:</span> {String(analysis.complexity)}</p>
+            <p className="text-sm text-slate-300"><span className="text-slate-500">Intended product:</span> {String(analysis.intendedProduct)}</p>
+            {(["targetUsers", "expectedOutcomes", "risks", "unclearRequirements", "securityConsiderations", "mvpScope", "milestones", "mentorQuestions", "scopeReductions"] as const).map((key) => {
+              const items = analysis[key];
+              return Array.isArray(items) && items.length ? <Bullets key={key} title={key.replaceAll(/([A-Z])/g, " $1")} items={items.map(String)} tone="text-indigo-300" /> : null;
+            })}
+            {Array.isArray(analysis.developmentPhases) && <div className="space-y-2">{analysis.developmentPhases.map((phase, index) => {
+              const item = phase as { name?: string; outcomes?: string[]; dependencies?: string[] };
+              return <article key={index} className="rounded border border-slate-800 p-3 text-sm text-slate-300">
+                <p className="font-medium text-white">{item.name}</p>
+                <p>Outcomes: {item.outcomes?.join("; ") || "Not specified"}</p>
+                <p>Dependencies: {item.dependencies?.join("; ") || "None identified"}</p>
+              </article>;
+            })}</div>}
+            {Array.isArray(analysis.technicalRecommendations) && <div className="space-y-2">{analysis.technicalRecommendations.map((recommendation, index) => {
+              const item = recommendation as { area?: string; options?: string[]; rationale?: string };
+              return <p key={index} className="text-sm text-slate-300"><span className="text-slate-500">{item.area}:</span> {item.options?.join(", ")} — {item.rationale}</p>;
+            })}</div>}
+          </section>;
+        }
+        if (kind === "match_explanations") {
+          const parsedExplanations = matchExplanationSchema.safeParse({ explanations: review.payload.explanations });
+          if (!parsedExplanations.success) {
+            return <p key={review.id} role="alert" className={ui.error}>Stored match explanations failed validation and cannot be displayed.</p>;
+          }
+          const explanations = parsedExplanations.data.explanations;
+          return <section key={review.id} className={`${ui.card} space-y-3`}>
+            <h2 className="text-lg font-semibold text-white">Gemini match explanations</h2>
+            <p className={ui.hint}>Deterministic match scores are unchanged.</p>
+            {Array.isArray(explanations) && explanations.map((raw, index) => {
+              const explanation = raw as { projectId?: string; relevance?: string; strengths?: string[]; gaps?: string[]; extensionIdeas?: string[] };
+              const project = projectById.get(explanation.projectId ?? "");
+              return <article key={explanation.projectId ?? index} className="border-t border-slate-800 pt-3">
+                <h3 className="font-medium text-white">{project?.title ?? "Student project"}</h3>
+                <p className="text-sm text-slate-300">{explanation.relevance}</p>
+                <Bullets title="Evidence-supported strengths" items={explanation.strengths} tone="text-emerald-300" />
+                <Bullets title="Missing capabilities" items={explanation.gaps} tone="text-amber-300" />
+                <Bullets title="Possible extensions" items={explanation.extensionIdeas} tone="text-indigo-300" />
+              </article>;
+            })}
+          </section>;
+        }
+        if (kind === "github_resources") {
+          const parsedRecommendations = z.array(repositoryRecommendationSchema).safeParse(review.payload.recommendations);
+          if (!parsedRecommendations.success) {
+            return <p key={review.id} role="alert" className={ui.error}>Stored GitHub recommendations failed validation and cannot be displayed.</p>;
+          }
+          const recommendations = parsedRecommendations.data;
+          return <section key={review.id} className={`${ui.card} space-y-3`}>
+            <h2 className="text-lg font-semibold text-white">Open-source resources from GitHub</h2>
+            <p className="text-sm text-slate-400">Repositories are real API results. Review licenses, security and fit before reuse; these are resources, not instructions to copy code.</p>
+            {recommendations.map((item, index) => {
+              return <article key={item.id ?? index} className="border-t border-slate-800 pt-3">
+                <a href={item.html_url} target="_blank" rel="noopener noreferrer" className="font-medium text-indigo-300">{item.full_name}</a>
+                <p className="text-sm text-slate-300">{item.description ?? "No description"}</p>
+                <p className="text-xs text-slate-500">{item.language ?? "Language unavailable"} · {item.stargazers_count} stars · {item.topics.join(", ") || "No topics"}</p>
+                <p className="mt-1 text-sm text-slate-300">Why relevant: {item.relevance}</p>
+                <p className="text-sm text-slate-300">Possible use: {item.possibleUse}</p>
+                <Bullets title="Limitations" items={item.limitations} tone="text-amber-300" />
+              </article>;
+            })}
+          </section>;
+        }
+        return null;
+      })}
+
+      {isMine && open && !["approved", "rejected", "revision_requested"].includes(request.status) && (
+        <section className={`${ui.card} space-y-3`}>
+          <h2 className="text-lg font-semibold text-white">Request decision</h2>
+          <p className={ui.subtitle}>Approve, reject, request a revision, or send feedback. Decisions are recorded and visible to the client.</p>
+          <form action={decideRequestAction} className="space-y-3">
+            <input type="hidden" name="requestId" value={request.id} />
+            <label htmlFor="decision-feedback" className={ui.label}>Feedback (required for rejection, revision, or feedback)</label>
+            <textarea id="decision-feedback" name="feedback" maxLength={2000} rows={4} className={ui.input} placeholder="Explain the decision and any next steps." />
+            <div className="flex flex-wrap gap-2">
+              <button name="decision" value="approved" className={ui.primaryButton}>Approve request</button>
+              <button name="decision" value="revision_requested" className={ui.secondaryButton}>Request revision</button>
+              <button name="decision" value="rejected" className={ui.dangerButton}>Reject request</button>
+              <button name="decision" value="feedback" className={ui.secondaryButton}>Send feedback</button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {isMine && open && ["approved", "rejected", "revision_requested"].includes(request.status) && (
+        <details className={ui.card}>
+          <summary className="cursor-pointer text-sm font-semibold text-slate-200">Add follow-up feedback</summary>
+          <form action={decideRequestAction} className="mt-3 space-y-3">
+            <input type="hidden" name="requestId" value={request.id} />
+            <input type="hidden" name="decision" value="feedback" />
+            <label htmlFor="follow-up-feedback" className={ui.label}>Feedback for the client</label>
+            <textarea id="follow-up-feedback" name="feedback" required minLength={10} maxLength={2000} rows={3} className={ui.input} />
+            <button type="submit" className={ui.secondaryButton}>Send feedback</button>
+          </form>
+        </details>
       )}
 
       {matches.length > 0 && (

@@ -6,6 +6,9 @@ import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
 import { runMatching } from "@/lib/matching/run";
+import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches } from "@/lib/mentor/analysis";
+import { getGitHubEvidence } from "@/lib/github";
+import { requestDecisionSchema } from "@/lib/mentor/review-schema";
 
 const idSchema = z.string().uuid();
 
@@ -36,18 +39,58 @@ export async function claimRequestAction(formData: FormData) {
 
   const { data, error } = await supabase
     .from("client_requests")
-    .update({ assigned_mentor_id: user.id, updated_at: new Date().toISOString() })
+    .update({ assigned_mentor_id: user.id, status: "under_review", updated_at: new Date().toISOString() })
     .eq("id", id.data)
     .is("assigned_mentor_id", null)
-    .neq("status", "closed")
+    .in("status", ["submitted", "brief_approved", "matched"])
     .select("id");
 
   if (error || !data || data.length === 0) {
     fail(path, "Could not claim this request. It may already be assigned.");
   }
+  await supabase.from("mentor_request_reviews").insert({
+    client_request_id: id.data,
+    mentor_id: user.id,
+    event_type: "claimed",
+    payload: {},
+  });
   revalidatePath(path);
   revalidatePath("/mentor/requests");
   redirect(path);
+}
+
+export async function decideRequestAction(formData: FormData) {
+  const session = await requireRole("mentor");
+  const parsed = requestDecisionSchema.safeParse(Object.fromEntries(formData.entries()));
+  if (!parsed.success) {
+    const id = idSchema.safeParse(formData.get("requestId"));
+    redirect(id.success
+      ? `/mentor/requests/${id.data}?error=${encodeURIComponent(parsed.error.issues[0].message)}`
+      : "/mentor/requests");
+  }
+
+  const path = `/mentor/requests/${parsed.data.requestId}`;
+  const request = await loadAssignedRequest(session, parsed.data.requestId, path);
+  if (["approved", "rejected", "revision_requested"].includes(request.status)
+    && parsed.data.decision !== "feedback") {
+    fail(path, "This request already has a mentor decision. The client must submit an updated version before a new decision.");
+  }
+  const { error } = await session.supabase.rpc("record_mentor_decision", {
+    p_request_id: parsed.data.requestId,
+    p_decision: parsed.data.decision,
+    p_feedback: parsed.data.feedback,
+  });
+  if (error) fail(path, "Could not record the decision, review history, and client notification.");
+
+  revalidatePath(path);
+  revalidatePath("/mentor/requests");
+  revalidatePath(`/client/requests/${parsed.data.requestId}`);
+  revalidatePath("/client/dashboard");
+  const notice = parsed.data.decision === "approved" ? "Request approved"
+    : parsed.data.decision === "rejected" ? "Request not approved"
+      : parsed.data.decision === "revision_requested" ? "Changes requested"
+        : "Mentor feedback sent";
+  redirect(`${path}?notice=${encodeURIComponent(`${notice}; the client was notified.`)}`);
 }
 
 export async function runMatchingAction(formData: FormData) {
@@ -55,17 +98,21 @@ export async function runMatchingAction(formData: FormData) {
   const id = idSchema.safeParse(formData.get("requestId"));
   if (!id.success) redirect("/mentor/requests");
   const path = `/mentor/requests/${id.data}`;
-  await loadAssignedRequest(session, id.data, path);
+  const request = await loadAssignedRequest(session, id.data, path);
+  if (["rejected", "revision_requested"].includes(request.status)) {
+    fail(path, "The client must submit an updated request before matching can run.");
+  }
 
   const { data: briefRow } = await session.supabase
     .from("project_briefs")
-    .select("id, content")
+    .select("id, content, approval_status")
     .eq("client_request_id", id.data)
-    .eq("approval_status", "approved")
     .order("version", { ascending: false })
     .limit(1)
     .maybeSingle();
-  if (!briefRow) fail(path, "The client has not approved a brief yet.");
+  if (!briefRow || briefRow.approval_status !== "approved") {
+    fail(path, "The latest brief needs client approval before matching can run.");
+  }
 
   const brief = briefSchema.safeParse(briefRow.content);
   if (!brief.success) fail(path, "The approved brief is not valid.");
@@ -78,6 +125,171 @@ export async function runMatchingAction(formData: FormData) {
   redirect(`${path}?notice=${encodeURIComponent("Matching re-run. Earlier decisions were reset.")}`);
 }
 
+export async function analyzeRequestAction(formData: FormData) {
+  const session = await requireRole("mentor");
+  const id = idSchema.safeParse(formData.get("requestId"));
+  if (!id.success) redirect("/mentor/requests");
+  const path = `/mentor/requests/${id.data}`;
+  await loadAssignedRequest(session, id.data, path);
+
+  const { data: request } = await session.supabase
+    .from("client_requests")
+    .select("title, raw_problem_description, intake, deadline, budget_note, created_at")
+    .eq("id", id.data)
+    .maybeSingle();
+  if (!request) fail(path, "Could not load this client request.");
+
+  const { data: brief } = await session.supabase
+    .from("project_briefs")
+    .select("version, content, approval_status")
+    .eq("client_request_id", id.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const result = await analyzeClientRequest({
+    request: {
+      title: request.title,
+      problem: request.raw_problem_description.slice(0, 5000),
+      intake: request.intake,
+      deadline: request.deadline,
+      budget: request.budget_note,
+      createdAt: request.created_at,
+    },
+    latestBrief: brief ? { version: brief.version, approvalStatus: brief.approval_status, content: brief.content } : null,
+  });
+  if (!result.ok) fail(path, result.error);
+
+  const { error } = await session.supabase.from("mentor_request_reviews").insert({
+    client_request_id: id.data,
+    mentor_id: session.user.id,
+    event_type: "analysis",
+    payload: { kind: "request_analysis", analysis: result.data },
+  });
+  if (error) fail(path, "Gemini analysis completed, but it could not be saved to review history.");
+
+  revalidatePath(path);
+  redirect(`${path}?notice=${encodeURIComponent("Gemini analysis saved for mentor review. It did not make a decision.")}`);
+}
+
+export async function analyzeMatchesAction(formData: FormData) {
+  const session = await requireRole("mentor");
+  const id = idSchema.safeParse(formData.get("requestId"));
+  if (!id.success) redirect("/mentor/requests");
+  const path = `/mentor/requests/${id.data}`;
+  await loadAssignedRequest(session, id.data, path);
+
+  const { data: request } = await session.supabase
+    .from("client_requests")
+    .select("title, raw_problem_description, intake")
+    .eq("id", id.data)
+    .maybeSingle();
+  const { data: matches } = await session.supabase
+    .from("match_results")
+    .select("student_project_id, score, classification, strengths, gaps, unknowns, critical_flags, completeness")
+    .eq("client_request_id", id.data)
+    .order("score", { ascending: false })
+    .limit(8);
+  if (!request || !matches?.length) fail(path, "Run deterministic matching before asking Gemini to explain candidates.");
+
+  const projectIds = matches.map((match) => match.student_project_id);
+  const { data: projects } = await session.supabase
+    .from("student_projects")
+    .select("id, owner_id, title, summary, domain, technologies, capabilities, maturity, github_url, demo_url, is_demo")
+    .in("id", projectIds);
+  const projectRows = projects ?? [];
+  projectRows.sort((a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id));
+  const ownerIds = Array.from(new Set(projectRows.flatMap((project) => project.owner_id ? [project.owner_id] : [])));
+  const { data: profiles } = ownerIds.length
+    ? await session.supabase.from("profiles").select("id, full_name").in("id", ownerIds)
+    : { data: [] };
+  const { data: studentProfiles } = ownerIds.length
+    ? await session.supabase.from("student_profiles").select("profile_id, university, major, skills, bio").in("profile_id", ownerIds)
+    : { data: [] };
+  const profileById = new Map((profiles ?? []).map((profile) => [profile.id, profile.full_name]));
+  const studentProfileById = new Map((studentProfiles ?? []).map((profile) => [profile.profile_id, profile]));
+  const projectData = await Promise.all(projectRows.slice(0, 5).map(async (project) => {
+    const repository = project.github_url ? await getGitHubEvidence(project.github_url) : null;
+    const match = matches.find((candidate) => candidate.student_project_id === project.id);
+    return {
+      studentProjectId: project.id,
+      studentName: project.owner_id ? profileById.get(project.owner_id) ?? "Student profile unavailable" : "Sample project",
+      studentProfile: project.owner_id ? studentProfileById.get(project.owner_id) ?? null : null,
+      isDemo: project.is_demo,
+      project: {
+        title: project.title,
+        summary: project.summary,
+        domain: project.domain,
+        technologies: project.technologies,
+        capabilities: project.capabilities,
+        maturity: project.maturity,
+        githubUrl: project.github_url,
+        demoUrl: project.demo_url,
+      },
+      deterministicMatch: match,
+      repositoryEvidence: repository?.ok ? repository.data : repository ? { unavailable: repository.error } : null,
+    };
+  }));
+
+  const result = await explainProjectMatches({
+    request: { title: request.title, problem: request.raw_problem_description, intake: request.intake },
+    projects: projectData,
+  });
+  if (!result.ok) fail(path, result.error);
+
+  const validIds = new Set(projectData.map((project) => project.studentProjectId));
+  const explanations = result.data.explanations.filter((item) => validIds.has(item.projectId));
+  const { error } = await session.supabase.from("mentor_request_reviews").insert({
+    client_request_id: id.data,
+    mentor_id: session.user.id,
+    event_type: "analysis",
+    payload: { kind: "match_explanations", explanations },
+  });
+  if (error) fail(path, "The explanation completed, but it could not be saved to review history.");
+
+  revalidatePath(path);
+  redirect(`${path}?notice=${encodeURIComponent("AI explanations saved. Deterministic scores and critical gaps remain unchanged.")}`);
+}
+
+export async function discoverRepositoriesAction(formData: FormData) {
+  const session = await requireRole("mentor");
+  const id = idSchema.safeParse(formData.get("requestId"));
+  if (!id.success) redirect("/mentor/requests");
+  const path = `/mentor/requests/${id.data}`;
+  await loadAssignedRequest(session, id.data, path);
+
+  const { data: request } = await session.supabase
+    .from("client_requests")
+    .select("title, raw_problem_description, intake")
+    .eq("id", id.data)
+    .maybeSingle();
+  const { data: brief } = await session.supabase
+    .from("project_briefs")
+    .select("content")
+    .eq("client_request_id", id.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (!request) fail(path, "Could not load this client request.");
+
+  const result = await discoverOpenSourceRepositories({
+    request: { title: request.title, problem: request.raw_problem_description, intake: request.intake },
+    latestBrief: brief?.content ?? null,
+  });
+  if (!result.ok) fail(path, result.error);
+
+  const { error } = await session.supabase.from("mentor_request_reviews").insert({
+    client_request_id: id.data,
+    mentor_id: session.user.id,
+    event_type: "analysis",
+    payload: { kind: "github_resources", ...result.data },
+  });
+  if (error) fail(path, "The repository review completed, but it could not be saved.");
+
+  revalidatePath(path);
+  redirect(`${path}?notice=${encodeURIComponent("Real GitHub repositories retrieved and reviewed.")}`);
+}
+
 export async function decideMatchAction(formData: FormData) {
   const session = await requireRole("mentor");
   const matchId = idSchema.safeParse(formData.get("matchId"));
@@ -88,6 +300,9 @@ export async function decideMatchAction(formData: FormData) {
   }
   const path = `/mentor/requests/${requestId.data}`;
   const request = await loadAssignedRequest(session, requestId.data, path);
+  if (["rejected", "revision_requested"].includes(request.status)) {
+    fail(path, "The client must submit an updated request before match decisions can continue.");
+  }
   if (request.status === "needs_clarification") {
     fail(path, "This request is waiting for the client to clarify. Decide after they respond.");
   }
@@ -133,31 +348,16 @@ const returnSchema = z.object({
 });
 
 export async function returnForClarificationAction(formData: FormData) {
-  const session = await requireRole("mentor");
   const parsed = returnSchema.safeParse(Object.fromEntries(formData.entries()));
   if (!parsed.success) {
     const id = idSchema.safeParse(formData.get("requestId"));
-    redirect(
-      id.success
-        ? `/mentor/requests/${id.data}?error=${encodeURIComponent(parsed.error.issues[0].message)}`
-        : "/mentor/requests",
-    );
+    redirect(id.success
+      ? `/mentor/requests/${id.data}?error=${encodeURIComponent(parsed.error.issues[0].message)}`
+      : "/mentor/requests");
   }
-  const path = `/mentor/requests/${parsed.data.requestId}`;
-  await loadAssignedRequest(session, parsed.data.requestId, path);
-
-  const { data, error } = await session.supabase
-    .from("client_requests")
-    .update({
-      status: "needs_clarification",
-      mentor_note: parsed.data.note,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", parsed.data.requestId)
-    .select("id");
-  if (error || !data || data.length === 0) fail(path, "Could not return the request.");
-
-  revalidatePath(path);
-  revalidatePath("/mentor/requests");
-  redirect(`/mentor/requests?notice=${encodeURIComponent("Request returned to the client.")}`);
+  const decisionForm = new FormData();
+  decisionForm.set("requestId", parsed.data.requestId);
+  decisionForm.set("decision", "revision_requested");
+  decisionForm.set("feedback", parsed.data.note);
+  await decideRequestAction(decisionForm);
 }

@@ -78,6 +78,15 @@ export function DashboardLayoutClient({
               >
                 Dashboard Overview
               </Link>
+              {role === "mentor" && (
+                <Link
+                  href="/mentor/requests"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="block rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-sm font-medium text-slate-200"
+                >
+                  Client Requests
+                </Link>
+              )}
             </nav>
           </div>
 

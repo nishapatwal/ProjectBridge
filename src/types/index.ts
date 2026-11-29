@@ -1,4 +1,9 @@
 export type UserRole = "client" | "student" | "mentor";
+export const USER_ROLES = ["client", "student", "mentor"] as const;
+
+export function isUserRole(value: unknown): value is UserRole {
+  return typeof value === "string" && USER_ROLES.includes(value as UserRole);
+}
 
 export interface Profile {
   id: string;

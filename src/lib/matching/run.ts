@@ -24,6 +24,10 @@ export async function runMatching(
   if (error) return { count: 0, error: "Could not load student projects." };
   if (!projects || projects.length === 0) return { count: 0 };
 
+  // Real student submissions are matched first. Sample projects are used only when no real project exists.
+  const real = projects.filter((project) => !project.is_demo);
+  const pool = real.length > 0 ? real : projects;
+
   const input: BriefInput = {
     domain: brief.domain,
     keywords: brief.keywords,
@@ -33,7 +37,7 @@ export async function runMatching(
     intendedUse: brief.intendedUse,
   };
 
-  const candidates: CandidateProject[] = projects.map((project) => ({
+  const candidates: CandidateProject[] = pool.map((project) => ({
     id: project.id,
     title: project.title,
     summary: project.summary,
@@ -74,6 +78,15 @@ export async function runMatching(
     .from("match_results")
     .upsert(rows, { onConflict: "client_request_id,student_project_id" });
   if (saveError) return { count: 0, error: "Could not save match results." };
+
+  // Remove results from earlier runs that no longer apply, such as sample projects once real ones exist.
+  const keepIds = rows.map((row) => row.student_project_id);
+  const { error: cleanupError } = await service
+    .from("match_results")
+    .delete()
+    .eq("client_request_id", requestId)
+    .not("student_project_id", "in", `(${keepIds.join(",")})`);
+  if (cleanupError) console.error("runMatching cleanup failed:", cleanupError.message);
 
   return { count: rows.length };
 }

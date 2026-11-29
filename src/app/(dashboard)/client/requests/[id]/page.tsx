@@ -83,6 +83,26 @@ export default async function ClientRequestPage({
     .maybeSingle();
   if (!request) notFound();
 
+  const [{ data: reviewEvents }, { data: notifications }, { data: requestVersions }] = await Promise.all([
+    supabase
+      .from("mentor_request_reviews")
+      .select("id, event_type, feedback, created_at")
+      .eq("client_request_id", request.id)
+      .in("event_type", ["approved", "rejected", "revision_requested", "feedback"])
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("notifications")
+      .select("id, title, body, created_at, read_at")
+      .eq("client_request_id", request.id)
+      .order("created_at", { ascending: false })
+      .limit(10),
+    supabase
+      .from("client_request_versions")
+      .select("version, snapshot, created_at")
+      .eq("client_request_id", request.id)
+      .order("version", { ascending: false }),
+  ]);
+
   if (searchParams.edit === "1" && request.status !== "closed") {
     return <RequestEditForm request={request} error={searchParams.error} />;
   }
@@ -117,6 +137,53 @@ export default async function ClientRequestPage({
       </div>
 
       <RequestOverview request={request} />
+
+      {requestVersions && requestVersions.length > 0 && (
+        <details className={ui.card}>
+          <summary className="cursor-pointer text-sm font-medium text-slate-200">
+            Request history ({requestVersions.length} saved {requestVersions.length === 1 ? "version" : "versions"})
+          </summary>
+          <ol className="mt-4 space-y-3">
+            {requestVersions.map((version) => {
+              const snapshot = version.snapshot as { title?: string; raw_problem_description?: string };
+              return (
+                <li key={version.version} className="border-l border-slate-700 pl-3">
+                  <p className="text-sm font-medium text-white">Version {version.version}: {snapshot.title ?? "Request"}</p>
+                  <p className="text-xs text-slate-500">Saved {formatDateTime(version.created_at)}</p>
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-slate-300">{snapshot.raw_problem_description}</p>
+                </li>
+              );
+            })}
+          </ol>
+        </details>
+      )}
+
+      {notifications && notifications.length > 0 && (
+        <section className={`${ui.card} space-y-3`}>
+          <h2 className="text-lg font-semibold text-white">Notifications</h2>
+          {notifications.map((notification) => (
+            <article key={notification.id} className="border-t border-slate-800 pt-3 first:border-0 first:pt-0">
+              <p className="font-medium text-slate-200">{notification.title}</p>
+              <p className="mt-1 text-sm text-slate-300">{notification.body}</p>
+              <p className="mt-1 text-xs text-slate-500">{formatDateTime(notification.created_at)}</p>
+            </article>
+          ))}
+        </section>
+      )}
+
+      {reviewEvents && reviewEvents.length > 0 && (
+        <section className={`${ui.card} space-y-3`}>
+          <h2 className="text-lg font-semibold text-white">Mentor feedback</h2>
+          {reviewEvents.map((review) => (
+            <article key={review.id} className="border-t border-slate-800 pt-3 first:border-0 first:pt-0">
+              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                {statusLabel(review.event_type)} · {formatDateTime(review.created_at)}
+              </p>
+              {review.feedback && <p className="mt-1 whitespace-pre-wrap text-sm text-slate-300">{review.feedback}</p>}
+            </article>
+          ))}
+        </section>
+      )}
 
       {searchParams.error && <p role="alert" className={ui.error}>{searchParams.error}</p>}
       {searchParams.notice && <p role="status" className={ui.notice}>{searchParams.notice}</p>}
@@ -181,6 +248,11 @@ export default async function ClientRequestPage({
       {request.status !== "closed" && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold text-white">Matching projects</h2>
+          {["submitted", "under_review", "revision_requested", "rejected", "needs_clarification"].includes(request.status) && (
+            <p className="rounded-md border border-amber-500/30 bg-amber-950/30 p-3 text-sm text-amber-200">
+              These match results may belong to an earlier request or brief version. Approve the latest brief to refresh them.
+            </p>
+          )}
 
           {matches.length === 0 ? (
             <p className="rounded-xl border border-dashed border-slate-700 p-6 text-sm text-slate-400">

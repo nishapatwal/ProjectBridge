@@ -18,9 +18,13 @@ export const ui = {
 const STATUS_LABELS: Record<string, string> = {
   draft: "Draft",
   submitted: "Submitted",
+  under_review: "Under review",
   needs_clarification: "Needs clarification",
+  revision_requested: "Revision requested",
   brief_approved: "Brief approved",
   matched: "Matches ready",
+  approved: "Approved",
+  rejected: "Rejected",
   closed: "Withdrawn",
 };
 

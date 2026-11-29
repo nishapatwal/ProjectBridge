@@ -28,7 +28,7 @@ export default async function StudentDashboardPage({
 
   const { data: projects, error } = await supabase
     .from("student_projects")
-    .select("id, title, summary, domain, technologies, maturity, availability, github_url, demo_url, created_at")
+    .select("id, title, summary, domain, technologies, maturity, availability, github_url, demo_url, github_suggested, created_at")
     .eq("owner_id", user.id)
     .is("archived_at", null)
     .order("created_at", { ascending: false });
@@ -85,6 +85,11 @@ export default async function StudentDashboardPage({
                 {project.domain ? `${project.domain} · ` : ""}
                 {AVAILABILITY_LABELS[project.availability] ?? project.availability}
               </p>
+              {project.github_suggested && (
+                <p className="text-xs text-slate-500">
+                  Technologies and capabilities were suggested from GitHub and are unverified.
+                </p>
+              )}
               {hasLink ? (
                 <div className="flex flex-wrap gap-4 text-sm">
                   {isWebLink(project.github_url) && (

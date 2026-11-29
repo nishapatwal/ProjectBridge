@@ -21,6 +21,7 @@ function buildRow(data: StudentProjectInput, formData: FormData) {
     delivery_evidence: formData.get("deliveryEvidence") === "on",
     github_url: data.githubUrl || null,
     demo_url: data.demoUrl || null,
+    github_suggested: formData.get("githubSuggested") === "1" && data.githubUrl !== "",
   };
 }
 

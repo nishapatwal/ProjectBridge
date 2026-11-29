@@ -1,4 +1,5 @@
 import { ui } from "@/lib/ui";
+import { GitHubSuggest } from "./github-suggest";
 
 export interface ProjectFormValues {
   id?: string;
@@ -14,6 +15,7 @@ export interface ProjectFormValues {
   delivery_evidence?: boolean;
   github_url?: string | null;
   demo_url?: string | null;
+  github_suggested?: boolean;
 }
 
 export function StudentProjectForm({
@@ -33,6 +35,7 @@ export function StudentProjectForm({
 
       <form action={action} className={`${ui.card} space-y-5`}>
         {project?.id && <input type="hidden" name="projectId" value={project.id} />}
+        <input type="hidden" id="githubSuggested" name="githubSuggested" defaultValue={project?.github_suggested ? "1" : ""} />
 
         <div>
           <label htmlFor="title" className={ui.label}>Project title *</label>
@@ -127,6 +130,7 @@ export function StudentProjectForm({
                 className={ui.input} placeholder="https://" />
             </div>
           </div>
+          <GitHubSuggest />
           <p className={ui.hint}>
             A mentor opens these links before approving a match. A link shows that the project exists. It does not
             prove quality.

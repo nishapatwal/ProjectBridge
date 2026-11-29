@@ -13,17 +13,17 @@ export interface RequestOverviewData {
   raw_problem_description: string;
 }
 
-const STEPS = ["Request submitted", "Brief approved", "Matches ready"];
+const STEPS = ["Request submitted", "Mentor review", "Decision"];
 
 const NEXT_HINTS = [
-  "Next: review the project brief below and approve it.",
-  "Next: matching projects will appear below once they are found.",
-  "Matches are ready. Review them below.",
+  "Your request is in the review queue.",
+  "A mentor is reviewing your request.",
+  "Review the mentor's decision and feedback below.",
 ];
 
 function currentStep(status: string): number {
-  if (status === "matched") return 2;
-  if (status === "brief_approved") return 1;
+  if (["under_review", "brief_approved", "matched"].includes(status)) return 1;
+  if (["approved", "rejected", "revision_requested"].includes(status)) return 2;
   return 0;
 }
 
@@ -57,6 +57,22 @@ export function RequestOverview({ request }: { request: RequestOverviewData }) {
           </ol>
           <p className="text-sm text-slate-400">{NEXT_HINTS[step]}</p>
         </div>
+      )}
+
+      {request.status === "revision_requested" && (
+        <p className="rounded-md border border-amber-500/30 bg-amber-950/30 p-3 text-sm text-amber-200">
+          Your mentor requested changes. Review the feedback below, edit your request, and save it to return it to the review queue.
+        </p>
+      )}
+      {request.status === "rejected" && (
+        <p className="rounded-md border border-red-500/30 bg-red-950/30 p-3 text-sm text-red-200">
+          Your mentor did not approve this request. Review the feedback below for the recorded reason.
+        </p>
+      )}
+      {request.status === "approved" && (
+        <p className="rounded-md border border-emerald-500/30 bg-emerald-950/30 p-3 text-sm text-emerald-200">
+          Your request has been approved by a mentor.
+        </p>
       )}
 
       <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">

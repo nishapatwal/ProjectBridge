@@ -51,6 +51,9 @@ NEXT_PUBLIC_SUPABASE_URL=https://your-project-id.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-or-publishable-key
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-secret-key
 NEXT_PUBLIC_APP_URL=http://localhost:3000
+GEMINI_API_KEY=your-gemini-api-key-here
+GEMINI_MODEL=gemini-2.5-flash
+GITHUB_TOKEN=your-github-personal-access-token-here
 ```
 
 > **Security Note**: Never commit `.env.local`. It is excluded by `.gitignore` and verified before every commit.
@@ -92,11 +95,29 @@ The database schema and demo seed records are version-controlled in the `supabas
      - **Team Sentinel** (Defensive Security & Cloud Systems squad)
      - **Team AlphaQuant** (Data Engineering & Financial Systems squad)
 
+3. `supabase/migrations/003_requests_and_briefs.sql`:
+   - Adds client requests, versioned structured briefs, and the existing brief approval flow.
+4. `supabase/migrations/004_student_projects_and_matches.sql`:
+   - Adds student portfolio projects and deterministic explainable match results.
+5. `supabase/migrations/005_student_project_links_and_archive.sql`:
+   - Adds `archived_at` for student project archive behavior. GitHub and demo links are already defined by migration 004.
+6. `supabase/migrations/006_mentor_review_workflow.sql`:
+   - Adds mentor notes, request snapshots, append-only review events, and in-app notifications.
+   - Extends request statuses and guards mentor request/match decisions while retaining existing request and project data.
+
 To run the seed script:
 
 ```bash
 npm run seed
 ```
+
+Apply all migrations in numeric order before using the connected Client, Student, and Mentor portals.
+
+## Mentor Review Integrations
+
+- Gemini analysis reuses the existing Gemini API request path and validates every response before saving it. Add `GEMINI_API_KEY` manually to your local environment to enable it; analysis remains advisory and does not decide request or match outcomes.
+- Public GitHub repository metadata, languages, topics, and README excerpts are fetched from the GitHub API. A `GITHUB_TOKEN` is optional and can raise API rate limits. Repository discovery runs only after an explicit mentor action; results come from GitHub search and Gemini may only annotate repositories returned by that search.
+- Mentor decisions and feedback are stored in review history and appear on the owning client's request page. Client notifications are in-app; no email or external notification provider is configured.
 
 ---
 

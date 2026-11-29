@@ -2,30 +2,81 @@ import Link from "next/link";
 import { requireRole } from "@/lib/auth";
 import { ui, formatDate, statusLabel } from "@/lib/ui";
 
-export default async function MentorRequestsPage({ searchParams }: { searchParams: { notice?: string } }) {
+export default async function MentorRequestsPage({
+  searchParams,
+}: {
+  searchParams: { notice?: string; q?: string; status?: string };
+}) {
   const { supabase, user } = await requireRole("mentor");
 
   const { data: requests, error } = await supabase
     .from("client_requests")
     .select("id, title, status, assigned_mentor_id, created_at")
-    .in("status", ["brief_approved", "needs_clarification", "matched"])
     .order("created_at", { ascending: false });
+
+  const allRequests = requests ?? [];
+  const q = searchParams.q?.trim().toLowerCase() ?? "";
+  const allowedStatuses = new Set([
+    "draft", "submitted", "under_review", "needs_clarification", "revision_requested",
+    "brief_approved", "matched", "approved", "rejected", "closed",
+  ]);
+  const statusFilter = allowedStatuses.has(searchParams.status ?? "") ? searchParams.status : "";
+  const visibleRequests = allRequests.filter((request) =>
+    (!q || request.title.toLowerCase().includes(q)) && (!statusFilter || request.status === statusFilter),
+  );
+  const metrics = [
+    { label: "Total requests", value: allRequests.length },
+    { label: "Pending review", value: allRequests.filter((request) => request.status === "submitted").length },
+    { label: "Under review", value: allRequests.filter((request) => request.status === "under_review").length },
+    { label: "Approved", value: allRequests.filter((request) => request.status === "approved").length },
+    { label: "Rejected", value: allRequests.filter((request) => request.status === "rejected").length },
+    { label: "Revisions requested", value: allRequests.filter((request) => request.status === "revision_requested").length },
+  ];
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
-      <h1 className={ui.title}>Client requests</h1>
+      <div>
+        <h1 className={ui.title}>Client requests</h1>
+        <p className={ui.subtitle}>Requests visible to your mentor role under the current assignment policy.</p>
+      </div>
 
       {searchParams.notice && <p role="status" className={ui.notice}>{searchParams.notice}</p>}
       {error && <p role="alert" className={ui.error}>Could not load requests. Please refresh the page.</p>}
 
-      {!error && (!requests || requests.length === 0) && (
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {metrics.map((metric) => (
+          <div key={metric.label} className={ui.card}>
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{metric.label}</p>
+            <p className="mt-2 text-2xl font-bold text-white">{metric.value}</p>
+          </div>
+        ))}
+      </div>
+
+      <form method="get" className="flex flex-col gap-3 sm:flex-row">
+        <label className="sr-only" htmlFor="request-search">Search requests</label>
+        <input id="request-search" name="q" defaultValue={searchParams.q} className={ui.input} placeholder="Search request titles" />
+        <label className="sr-only" htmlFor="request-status">Filter by status</label>
+        <select id="request-status" name="status" defaultValue={statusFilter} className={ui.input}>
+          <option value="">All statuses</option>
+          {Array.from(allowedStatuses).map((status) => <option key={status} value={status}>{statusLabel(status)}</option>)}
+        </select>
+        <button type="submit" className={ui.secondaryButton}>Filter</button>
+      </form>
+
+      {!error && allRequests.length === 0 && (
         <p className="rounded-xl border border-dashed border-slate-700 p-10 text-center text-slate-400">
           No requests are waiting for review.
         </p>
       )}
 
+      {!error && allRequests.length > 0 && visibleRequests.length === 0 && (
+        <p className="rounded-xl border border-dashed border-slate-700 p-10 text-center text-slate-400">
+          No requests match these filters.
+        </p>
+      )}
+
       <ul className="space-y-3">
-        {(requests ?? []).map((request) => (
+        {visibleRequests.map((request) => (
           <li key={request.id}>
             <Link href={`/mentor/requests/${request.id}`} className={`${ui.card} block hover:border-slate-700`}>
               <div className="flex items-center justify-between gap-3">
