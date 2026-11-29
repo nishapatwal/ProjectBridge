@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { getAuthMode } from "../src/lib/auth-config";
 import { parseGitHubRepositoryUrl } from "../src/lib/github";
-import { matchExplanationSchema, requestAnalysisSchema } from "../src/lib/mentor/analysis";
+import { matchExplanationSchema, requestAnalysisSchema, validateEligibleRecommendations } from "../src/lib/mentor/analysis";
 import { requestDecisionSchema } from "../src/lib/mentor/review-schema";
 import { isUserRole } from "../src/types";
 
@@ -38,6 +38,12 @@ describe("Mentor AI and GitHub data validation", () => {
       intendedProduct: "An inventory dashboard.",
       targetUsers: ["Warehouse staff"],
       expectedOutcomes: ["Fewer stock discrepancies"],
+      requiredLanguages: ["TypeScript"],
+      frameworks: ["Next.js"],
+      backendRequirements: ["Authenticated inventory API"],
+      databaseRequirements: ["Store stock levels"],
+      deliverables: ["Inventory dashboard"],
+      relevantStudentSkills: ["API development"],
       feasibility: "feasible_with_changes",
       feasibilityRationale: "The scope needs a defined source of inventory data.",
       complexity: "medium",
@@ -53,6 +59,14 @@ describe("Mentor AI and GitHub data validation", () => {
       scopeReductions: ["Defer forecasting to a later phase."],
     };
     assert.equal(requestAnalysisSchema.safeParse(valid).success, true);
+    const legacyAnalysis = { ...valid };
+    delete (legacyAnalysis as Partial<typeof valid>).requiredLanguages;
+    delete (legacyAnalysis as Partial<typeof valid>).frameworks;
+    delete (legacyAnalysis as Partial<typeof valid>).backendRequirements;
+    delete (legacyAnalysis as Partial<typeof valid>).databaseRequirements;
+    delete (legacyAnalysis as Partial<typeof valid>).deliverables;
+    delete (legacyAnalysis as Partial<typeof valid>).relevantStudentSkills;
+    assert.equal(requestAnalysisSchema.safeParse(legacyAnalysis).success, true);
     assert.equal(requestAnalysisSchema.safeParse({ ...valid, feasibility: "guaranteed" }).success, false);
   });
 
@@ -60,13 +74,30 @@ describe("Mentor AI and GitHub data validation", () => {
     const result = matchExplanationSchema.safeParse({
       explanations: [{
         projectId: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3",
+        relevanceScore: 78,
+        mentorGuidance: "moderately_relevant",
         relevance: "The listed project supports inventory counts.",
+        compatibility: { languages: ["TypeScript"], frameworks: ["Next.js"], skills: ["API development"], technologies: ["PostgreSQL"] },
+        requirementComparison: [{ requirement: "Inventory dashboard", status: "partially_supported", evidence: "The description lists stock counts." }],
         strengths: ["Inventory data is already modeled."],
         gaps: ["No audit trail is listed."],
+        risks: ["Auditability needs confirmation."],
         extensionIdeas: ["Add per-location stock history."],
       }],
     });
     assert.equal(result.success, true);
+    if (!result.success) return;
+    assert.equal(validateEligibleRecommendations(result.data.explanations, ["8e7d68bc-cc98-4db4-9413-1453a51ba2b3"]).ok, true);
+    assert.equal(validateEligibleRecommendations(result.data.explanations, ["07f230c7-9131-438e-a613-72b379ef96a1"]).ok, false);
+    assert.equal(validateEligibleRecommendations([], ["8e7d68bc-cc98-4db4-9413-1453a51ba2b3"]).ok, false);
+    assert.equal(matchExplanationSchema.safeParse({ explanations: [{
+      projectId: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3",
+      relevanceScore: 101,
+      mentorGuidance: "highly_relevant",
+      relevance: "Invalid score.",
+      compatibility: { languages: [], frameworks: [], skills: [], technologies: [] },
+      requirementComparison: [], strengths: [], gaps: [], risks: [], extensionIdeas: [],
+    }] }).success, false);
   });
 
   it("accepts only direct github.com repository links", () => {

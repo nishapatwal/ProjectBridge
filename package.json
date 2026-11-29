@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "type-check": "tsc --noEmit",
-    "test": "node --import tsx --test tests/foundation.test.mjs tests/matching.test.ts tests/mentor.test.ts",
+    "test": "node --import tsx --test tests/foundation.test.mjs tests/matching.test.ts tests/mentor.test.ts tests/github-suggest.test.ts",
     "seed": "tsx scripts/seed.ts"
   },
   "dependencies": {

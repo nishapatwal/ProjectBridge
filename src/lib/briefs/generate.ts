@@ -104,13 +104,14 @@ export async function generateGeminiJson<T>(
   input: unknown,
   schema: ZodType<T>,
   schemaDescription = "one JSON value matching the validated output schema",
+  modelOverride?: string,
 ): Promise<GeminiJsonResult<T>> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey.includes("your-gemini-api-key")) {
     return { ok: false, error: "GEMINI_API_KEY is not configured." };
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = modelOverride || process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const safeInput = JSON.stringify(input).replaceAll("</untrusted_data>", "<\\/untrusted_data>");
   try {
     const response = await fetch(
@@ -136,7 +137,12 @@ export async function generateGeminiJson<T>(
       return { ok: false, error: response.status === 429 ? "Gemini rate limit reached. Try again later." : "Gemini analysis request failed." };
     }
     const data = await response.json();
-    const text: string | undefined = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const parts = data?.candidates?.[0]?.content?.parts;
+    const text = Array.isArray(parts)
+      ? parts.filter((part: { text?: unknown; thought?: unknown }) => typeof part.text === "string" && part.thought !== true)
+        .map((part: { text: string }) => part.text)
+        .join("")
+      : "";
     if (!text) return { ok: false, error: "Gemini returned an empty response." };
     const parsed = schema.safeParse(JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, "")));
     return parsed.success

@@ -67,7 +67,7 @@ export function GitHubSuggest() {
         text:
           result.source === "ai"
             ? `Added suggestions from ${result.repository}. Review and edit them before saving. They come from public GitHub data and stay marked as unverified.`
-            : "AI was unavailable, so only the repository's languages and topics were added. Review them before saving. They stay marked as unverified.",
+            : `${result.aiError ?? "Gemini analysis is unavailable."} GitHub languages and topics were still added. Review them before saving; they stay marked as unverified.`,
       });
     } catch {
       setStatus({ tone: "error", text: "Could not read the repository right now. You can fill the fields in by hand." });

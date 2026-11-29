@@ -11,6 +11,7 @@ export type GitHubSuggestion =
       technologies: string[];
       capabilities: string[];
       domain: string | null;
+      aiError?: string;
     }
   | { ok: false; error: string };
 
@@ -49,13 +50,14 @@ function cleanList(items: string[], limit: number): string[] {
 }
 
 function topLanguages(repo: GitHubRepository, limit: number): string[] {
-  return Object.entries(repo.languages)
+  const languages = Object.entries(repo.languages)
     .sort((a, b) => b[1] - a[1])
     .slice(0, limit)
     .map(([name]) => name);
+  return languages.length ? languages : repo.language ? [repo.language] : [];
 }
 
-function githubOnlySuggestion(repo: GitHubRepository): GitHubSuggestion {
+function githubOnlySuggestion(repo: GitHubRepository, aiError: string): GitHubSuggestion {
   return {
     ok: true,
     source: "github",
@@ -64,7 +66,15 @@ function githubOnlySuggestion(repo: GitHubRepository): GitHubSuggestion {
     technologies: cleanList(topLanguages(repo, 6), 6),
     capabilities: cleanList(repo.topics.map((topic) => topic.replaceAll("-", " ")), 8),
     domain: null,
+    aiError: explainAIError(aiError),
   };
+}
+
+function explainAIError(error: string): string {
+  if (error.includes("not configured")) return "Gemini is not configured for this deployment.";
+  if (error.includes("rate limit")) return "Gemini has reached its current request limit.";
+  if (error.includes("schema") || error.includes("empty response")) return "Gemini returned an incomplete analysis.";
+  return "Gemini is temporarily unavailable.";
 }
 
 export async function suggestFromGitHub(url: string): Promise<GitHubSuggestion> {
@@ -81,22 +91,25 @@ export async function suggestFromGitHub(url: string): Promise<GitHubSuggestion> 
     readme: repo.readmeExcerpt ? repo.readmeExcerpt.slice(0, 4000) : null,
   };
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await generateGeminiJson(SYSTEM_PROMPT, input, suggestionSchema, SHAPE);
-    if (result.ok) {
-      return {
-        ok: true,
-        source: "ai",
-        repository: repo.full_name,
-        description: repo.description,
-        // The main languages come straight from GitHub, so they are always included.
-        technologies: cleanList([...topLanguages(repo, 3), ...result.data.technologies], 12),
-        capabilities: cleanList(result.data.capabilities, 10),
-        domain: result.data.domain?.trim() || null,
-      };
-    }
-    if (result.error.includes("rate limit")) break;
+  const result = await generateGeminiJson(
+    SYSTEM_PROMPT,
+    input,
+    suggestionSchema,
+    SHAPE,
+    "gemini-3.5-flash-lite",
+  );
+  if (result.ok) {
+    return {
+      ok: true,
+      source: "ai",
+      repository: repo.full_name,
+      description: repo.description,
+      // The main languages come straight from GitHub, so they are always included.
+      technologies: cleanList([...topLanguages(repo, 3), ...result.data.technologies], 12),
+      capabilities: cleanList(result.data.capabilities, 10),
+      domain: result.data.domain?.trim() || null,
+    };
   }
 
-  return githubOnlySuggestion(repo);
+  return githubOnlySuggestion(repo, result.error);
 }

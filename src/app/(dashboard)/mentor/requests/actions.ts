@@ -6,7 +6,7 @@ import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
 import { runMatching } from "@/lib/matching/run";
-import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches } from "@/lib/mentor/analysis";
+import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches, validateEligibleRecommendations } from "@/lib/mentor/analysis";
 import { getGitHubEvidence } from "@/lib/github";
 import { requestDecisionSchema } from "@/lib/mentor/review-schema";
 
@@ -188,9 +188,11 @@ export async function analyzeMatchesAction(formData: FormData) {
     .from("match_results")
     .select("student_project_id, score, classification, strengths, gaps, unknowns, critical_flags, completeness")
     .eq("client_request_id", id.data)
+    .neq("classification", "critical_gap")
     .order("score", { ascending: false })
     .limit(8);
-  if (!request || !matches?.length) fail(path, "Run deterministic matching before asking Gemini to explain candidates.");
+  if (!request) fail(path, "Could not load this client request.");
+  if (!matches?.length) fail(path, "There are no eligible projects to recommend. Run deterministic matching or review its critical gaps first.");
 
   const projectIds = matches.map((match) => match.student_project_id);
   const { data: projects } = await session.supabase
@@ -199,23 +201,19 @@ export async function analyzeMatchesAction(formData: FormData) {
     .in("id", projectIds);
   const projectRows = projects ?? [];
   projectRows.sort((a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id));
-  const ownerIds = Array.from(new Set(projectRows.flatMap((project) => project.owner_id ? [project.owner_id] : [])));
-  const { data: profiles } = ownerIds.length
-    ? await session.supabase.from("profiles").select("id, full_name").in("id", ownerIds)
-    : { data: [] };
+  const realProjectRows = projectRows.filter((project) => !project.is_demo);
+  if (!realProjectRows.length) fail(path, "No real student projects are currently eligible for AI recommendations.");
+  const ownerIds = Array.from(new Set(realProjectRows.flatMap((project) => project.owner_id ? [project.owner_id] : [])));
   const { data: studentProfiles } = ownerIds.length
-    ? await session.supabase.from("student_profiles").select("profile_id, university, major, skills, bio").in("profile_id", ownerIds)
+    ? await session.supabase.from("student_profiles").select("profile_id, skills").in("profile_id", ownerIds)
     : { data: [] };
-  const profileById = new Map((profiles ?? []).map((profile) => [profile.id, profile.full_name]));
-  const studentProfileById = new Map((studentProfiles ?? []).map((profile) => [profile.profile_id, profile]));
-  const projectData = await Promise.all(projectRows.slice(0, 5).map(async (project) => {
+  const skillsByOwner = new Map((studentProfiles ?? []).map((profile) => [profile.profile_id, profile.skills ?? []]));
+  const projectData = await Promise.all(realProjectRows.slice(0, 5).map(async (project) => {
     const repository = project.github_url ? await getGitHubEvidence(project.github_url) : null;
     const match = matches.find((candidate) => candidate.student_project_id === project.id);
     return {
       studentProjectId: project.id,
-      studentName: project.owner_id ? profileById.get(project.owner_id) ?? "Student profile unavailable" : "Sample project",
-      studentProfile: project.owner_id ? studentProfileById.get(project.owner_id) ?? null : null,
-      isDemo: project.is_demo,
+      listedSkills: project.owner_id ? skillsByOwner.get(project.owner_id) ?? [] : [],
       project: {
         title: project.title,
         summary: project.summary,
@@ -227,7 +225,7 @@ export async function analyzeMatchesAction(formData: FormData) {
         demoUrl: project.demo_url,
       },
       deterministicMatch: match,
-      repositoryEvidence: repository?.ok ? repository.data : repository ? { unavailable: repository.error } : null,
+      repositoryEvidence: repository?.ok ? repository.data : repository ? { unavailable: repository.error } : { unavailable: "No GitHub repository URL is listed." },
     };
   }));
 
@@ -237,8 +235,14 @@ export async function analyzeMatchesAction(formData: FormData) {
   });
   if (!result.ok) fail(path, result.error);
 
-  const validIds = new Set(projectData.map((project) => project.studentProjectId));
-  const explanations = result.data.explanations.filter((item) => validIds.has(item.projectId));
+  const validatedRecommendations = validateEligibleRecommendations(
+    result.data.explanations,
+    projectData.map((project) => project.studentProjectId),
+  );
+  if (!validatedRecommendations.ok) {
+    fail(path, "Gemini could not evaluate every eligible project. Try again later.");
+  }
+  const explanations = validatedRecommendations.data;
   const { error } = await session.supabase.from("mentor_request_reviews").insert({
     client_request_id: id.data,
     mentor_id: session.user.id,

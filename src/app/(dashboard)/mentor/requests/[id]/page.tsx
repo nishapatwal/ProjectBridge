@@ -45,6 +45,7 @@ type StoredCriterion = {
 };
 
 type ProjectInfo = {
+  id: string;
   owner_id: string | null;
   title: string;
   domain: string | null;
@@ -465,7 +466,7 @@ export default async function MentorRequestPage({
             <p className="text-sm text-slate-300"><span className="text-slate-500">Feasibility:</span> {String(analysis.feasibility)} — {String(analysis.feasibilityRationale)}</p>
             <p className="text-sm text-slate-300"><span className="text-slate-500">Complexity:</span> {String(analysis.complexity)}</p>
             <p className="text-sm text-slate-300"><span className="text-slate-500">Intended product:</span> {String(analysis.intendedProduct)}</p>
-            {(["targetUsers", "expectedOutcomes", "risks", "unclearRequirements", "securityConsiderations", "mvpScope", "milestones", "mentorQuestions", "scopeReductions"] as const).map((key) => {
+            {(["targetUsers", "expectedOutcomes", "requiredLanguages", "frameworks", "backendRequirements", "databaseRequirements", "deliverables", "relevantStudentSkills", "risks", "unclearRequirements", "securityConsiderations", "mvpScope", "milestones", "mentorQuestions", "scopeReductions"] as const).map((key) => {
               const items = analysis[key];
               return Array.isArray(items) && items.length ? <Bullets key={key} title={key.replaceAll(/([A-Z])/g, " $1")} items={items.map(String)} tone="text-indigo-300" /> : null;
             })}
@@ -491,16 +492,43 @@ export default async function MentorRequestPage({
           const explanations = parsedExplanations.data.explanations;
           return <section key={review.id} className={`${ui.card} space-y-3`}>
             <h2 className="text-lg font-semibold text-white">Gemini match explanations</h2>
-            <p className={ui.hint}>Deterministic match scores are unchanged.</p>
+            <p className={ui.hint}>AI relevance scores are estimates, not guarantees. Deterministic scores and mentor eligibility rules remain unchanged. Recommendations are advisory only.</p>
             {Array.isArray(explanations) && explanations.map((raw, index) => {
-              const explanation = raw as { projectId?: string; relevance?: string; strengths?: string[]; gaps?: string[]; extensionIdeas?: string[] };
+              const explanation = raw as {
+                projectId?: string; relevanceScore?: number; mentorGuidance?: string; relevance?: string;
+                compatibility?: { languages: string[]; frameworks: string[]; skills: string[]; technologies: string[] };
+                requirementComparison?: Array<{ requirement: string; status: string; evidence: string }>;
+                strengths?: string[]; gaps?: string[]; risks?: string[]; extensionIdeas?: string[];
+              };
               const project = projectById.get(explanation.projectId ?? "");
+              const mentorName = project?.owner_id ? profileById.get(project.owner_id) : null;
+              const student = project?.owner_id ? studentProfileById.get(project.owner_id) : null;
+              const dbMatch = matches.find((match) => match.student_project_id === project?.id);
+              const matchDetails = dbMatch?.criterion_scores as { projectTitle?: string } | null;
               return <article key={explanation.projectId ?? index} className="border-t border-slate-800 pt-3">
-                <h3 className="font-medium text-white">{project?.title ?? "Student project"}</h3>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="font-medium text-white">{project?.title ?? matchDetails?.projectTitle ?? "Student project"}</h3>
+                    <p className="text-xs text-slate-400">{project?.is_demo ? "Sample project" : mentorName ?? "Student profile unavailable"}{student?.major ? ` · ${student.major}` : ""}</p>
+                  </div>
+                  <p className="text-right text-sm font-semibold text-indigo-300">{explanation.relevanceScore}/100<span className="block text-xs font-normal text-slate-500">AI estimated relevance</span></p>
+                </div>
+                {project?.summary && <p className="text-sm text-slate-300">{project.summary}</p>}
+                {project?.github_url && isWebLink(project.github_url) && <a href={project.github_url} target="_blank" rel="noopener noreferrer" className="text-sm text-indigo-300">Open listed GitHub repository</a>}
+                <p className="text-xs text-slate-400">Mentor guidance: {String(explanation.mentorGuidance ?? "potentially_relevant").replaceAll("_", " ")} · AI inference</p>
                 <p className="text-sm text-slate-300">{explanation.relevance}</p>
+                {explanation.compatibility && <div className="grid gap-2 text-xs text-slate-300 sm:grid-cols-2">
+                  {([ ["Languages", explanation.compatibility.languages], ["Frameworks", explanation.compatibility.frameworks], ["Skills", explanation.compatibility.skills], ["Technologies", explanation.compatibility.technologies] ] as Array<[string, string[]]>).map(([label, values]) => <p key={label}><span className="text-slate-500">{label}:</span> {values.join(", ") || "No matching evidence"}</p>)}
+                </div>}
+                {explanation.requirementComparison?.length ? <div className="space-y-1">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Requirement comparison</p>
+                  {explanation.requirementComparison.map((item, itemIndex) => <p key={itemIndex} className="text-xs text-slate-300"><span className="text-slate-400">{item.requirement}</span> · {item.status.replaceAll("_", " ")} · {item.evidence}</p>)}
+                </div> : null}
                 <Bullets title="Evidence-supported strengths" items={explanation.strengths} tone="text-emerald-300" />
-                <Bullets title="Missing capabilities" items={explanation.gaps} tone="text-amber-300" />
+                <Bullets title="Missing or unverified information (not proof of absence)" items={explanation.gaps} tone="text-amber-300" />
+                <Bullets title="Risks or limitations" items={explanation.risks} tone="text-amber-300" />
                 <Bullets title="Possible extensions" items={explanation.extensionIdeas} tone="text-indigo-300" />
+                <p className="text-xs text-slate-500">Project and profile fields come from ProjectBridge. Retrieved repository evidence is supplied to the analysis when available; all relevance assessments are AI inference. Missing GitHub evidence does not stop recommendations.</p>
               </article>;
             })}
           </section>;
