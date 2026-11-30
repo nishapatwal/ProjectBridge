@@ -8,6 +8,7 @@ import {
   type BriefInput,
   type CandidateProject,
 } from "../src/lib/matching/engine";
+import { selectEligibleStudentProjects, splitMentorShortlist } from "../src/lib/matching/pipeline";
 
 const brief: BriefInput = {
   domain: "Cybersecurity",
@@ -75,4 +76,56 @@ test("unknown delivery history is flagged and not rewarded", () => {
 test("missing required technologies are listed as gaps", () => {
   const r = scoreProject(brief, candidate({ technologies: ["TypeScript"] }));
   assert.ok(r.gaps.some((g) => g.includes("postgresql")));
+});
+
+test("candidate selection excludes samples and archived projects but keeps active student submissions", () => {
+  const githubTodo = {
+    id: "todo",
+    title: "To-Do List",
+    summary: "A task list app with due dates and completion tracking.",
+    domain: "Productivity",
+    technologies: ["TypeScript", "React"],
+    capabilities: ["task management", "due dates", "completion tracking"],
+    maturity: "prototype" as const,
+    availability: "available" as const,
+    availableFrom: null,
+    completedDeliveries: null,
+    deliveryEvidence: false,
+    is_demo: false,
+    archived_at: null,
+  };
+  const eligible = selectEligibleStudentProjects([
+    githubTodo,
+    { ...githubTodo, id: "sample", title: "SafeClick Awareness Trainer", is_demo: true },
+    { ...githubTodo, id: "archived", archived_at: "2026-11-20T00:00:00Z" },
+  ]);
+
+  assert.deepEqual(eligible.map((project) => project.id), ["todo"]);
+  const ranked = rankMatches({
+    domain: "Productivity",
+    keywords: ["task management", "due dates"],
+    requiredTechnologies: ["TypeScript"],
+    preferredTechnologies: [],
+    deadline: null,
+    intendedUse: "experiment",
+  }, eligible);
+  assert.equal(ranked[0].projectId, "todo");
+  assert.ok(ranked[0].score > 0);
+});
+
+test("mentor shortlist uses ranked non-critical matches and retains all other evaluated projects", () => {
+  const ranked = rankMatches(brief, [
+    candidate({ id: "first", title: "A first match" }),
+    candidate({ id: "second", title: "B second match" }),
+    candidate({ id: "third", title: "C third match" }),
+    candidate({ id: "fourth", title: "D fourth match" }),
+    candidate({ id: "critical", title: "Z critical match", availability: "unavailable" }),
+  ]);
+  const { shortlist, others } = splitMentorShortlist(ranked);
+
+  assert.equal(shortlist.length, 3);
+  assert.ok(shortlist.every((match) => match.classification !== "critical_gap"));
+  assert.equal(others.length, 2);
+  assert.ok(others.some((match) => match.projectId === "fourth"));
+  assert.ok(others.some((match) => match.projectId === "critical"));
 });

@@ -7,6 +7,7 @@ import {
   type CandidateProject,
   type Maturity,
 } from "./engine";
+import { selectEligibleStudentProjects } from "./pipeline";
 
 // Callers must confirm the user may act on this request before calling this.
 // It runs with elevated access so match rows are written by the server, never by the browser.
@@ -22,11 +23,8 @@ export async function runMatching(
     .select("*")
     .is("archived_at", null);
   if (error) return { count: 0, error: "Could not load student projects." };
-  if (!projects || projects.length === 0) return { count: 0 };
-
-  // Real student submissions are matched first. Sample projects are used only when no real project exists.
-  const real = projects.filter((project) => !project.is_demo);
-  const pool = real.length > 0 ? real : projects;
+  const pool = selectEligibleStudentProjects(projects ?? []);
+  if (pool.length === 0) return { count: 0 };
 
   const input: BriefInput = {
     domain: brief.domain,

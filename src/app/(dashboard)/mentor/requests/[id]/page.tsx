@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
+import { isLatestBriefApprovedByClient, requestStatusForLatestBrief } from "@/lib/briefs/approval";
 import { formatDate, formatDateTime, ui, statusLabel } from "@/lib/ui";
 import {
   claimRequestAction,
@@ -13,6 +14,7 @@ import {
   runMatchingAction,
 } from "../actions";
 import { getGitHubEvidence, type GitHubRepository } from "@/lib/github";
+import { selectEligibleStudentProjects, splitMentorShortlist } from "@/lib/matching/pipeline";
 import {
   matchExplanationSchema,
   repositoryRecommendationSchema,
@@ -94,7 +96,7 @@ export default async function MentorRequestPage({
 
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, title, status, assigned_mentor_id, mentor_note, raw_problem_description, intake, deadline, budget_note, created_at, updated_at")
+    .select("id, title, status, assigned_mentor_id, created_by, mentor_note, raw_problem_description, intake, deadline, budget_note, created_at, updated_at")
     .eq("id", params.id)
     .maybeSingle();
   if (!request) notFound();
@@ -102,20 +104,10 @@ export default async function MentorRequestPage({
   const isMine = request.assigned_mentor_id === user.id;
   const open = request.status !== "closed";
 
-  const { data: briefRow } = await supabase
-    .from("project_briefs")
-    .select("version, content")
-    .eq("client_request_id", request.id)
-    .eq("approval_status", "approved")
-    .order("version", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  const brief = briefRow ? briefSchema.safeParse(briefRow.content) : null;
-
   const [{ data: latestBrief }, { data: requestVersions }, { data: reviewRows }] = await Promise.all([
     supabase
       .from("project_briefs")
-      .select("version, content, source, approval_status, created_at")
+      .select("version, content, source, approval_status, approved_by, approved_at, created_at")
       .eq("client_request_id", request.id)
       .order("version", { ascending: false })
       .limit(1)
@@ -133,24 +125,30 @@ export default async function MentorRequestPage({
       .order("created_at", { ascending: false })
       .limit(20),
   ]);
+  const brief = latestBrief ? briefSchema.safeParse(latestBrief.content) : null;
+  const latestBriefApproved = isLatestBriefApprovedByClient(latestBrief ? [latestBrief] : [], request.created_by);
   const reviews = (reviewRows ?? []) as StoredReview[];
 
   const { data: matchRows } = await supabase.from("match_results").select("*").eq("client_request_id", request.id);
 
-  const matches = [...(matchRows ?? [])].sort((a, b) => {
+  const storedMatches = [...(matchRows ?? [])].sort((a, b) => {
     const aCritical = a.classification === "critical_gap" ? 1 : 0;
     const bCritical = b.classification === "critical_gap" ? 1 : 0;
     if (aCritical !== bCritical) return aCritical - bCritical;
     return Number(b.score) - Number(a.score);
   });
 
-  const projectIds = matches.map((match) => match.student_project_id);
-  const { data: projectRows } = projectIds.length
+  const storedProjectIds = storedMatches.map((match) => match.student_project_id);
+  const { data: storedProjectRows } = storedProjectIds.length
     ? await supabase
         .from("student_projects")
-        .select("id, owner_id, title, domain, capabilities, summary, technologies, maturity, github_url, demo_url, is_demo")
-        .in("id", projectIds)
+        .select("id, owner_id, title, domain, capabilities, summary, technologies, maturity, github_url, demo_url, is_demo, archived_at")
+        .in("id", storedProjectIds)
     : { data: [] };
+  const projectRows = selectEligibleStudentProjects(storedProjectRows ?? []);
+  const eligibleProjectIds = new Set(projectRows.map((project) => project.id));
+  const matches = storedMatches.filter((match) => eligibleProjectIds.has(match.student_project_id));
+  const projectIds = matches.map((match) => match.student_project_id);
   const orderedProjectRows = [...(projectRows ?? [])].sort(
     (a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id),
   );
@@ -174,9 +172,7 @@ export default async function MentorRequestPage({
     githubEvidence.set(project.id, result.ok ? result.data : result.error);
   }));
 
-  const shortlist = matches.filter((match) => match.classification !== "critical_gap").slice(0, 3);
-  const shortlistIds = new Set(shortlist.map((match) => match.id));
-  const others = matches.filter((match) => !shortlistIds.has(match.id));
+  const { shortlist, others } = splitMentorShortlist(matches);
 
   const renderCard = (match: (typeof matches)[number], rank: number) => {
     const details = (match.criterion_scores ?? {}) as {
@@ -325,7 +321,11 @@ export default async function MentorRequestPage({
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div>
-        <span className={ui.badge}>{statusLabel(request.status)}</span>
+        <span className={ui.badge}>{statusLabel(requestStatusForLatestBrief(
+          request.status,
+          latestBriefApproved,
+          Boolean(request.assigned_mentor_id),
+        ))}</span>
         <h1 className={`mt-2 ${ui.title}`}>{request.title}</h1>
       </div>
 
@@ -424,10 +424,10 @@ export default async function MentorRequestPage({
             })()}
           </div>
         )}
-        {latestBrief?.approval_status !== "approved" && <p className="text-xs text-amber-300">Client approval of the latest brief is required before deterministic matching can run.</p>}
+        {!latestBriefApproved && <p className="text-xs text-amber-300">Client approval of the latest brief is required before deterministic matching can run.</p>}
       </section>
 
-      {isMine && open && latestBrief?.approval_status === "approved" && brief?.success && (
+      {isMine && open && latestBriefApproved && brief?.success && (
         <form action={runMatchingAction} className={`${ui.card} space-y-2`}>
           <input type="hidden" name="requestId" value={request.id} />
           <h2 className="text-lg font-semibold text-white">Student project matching</h2>

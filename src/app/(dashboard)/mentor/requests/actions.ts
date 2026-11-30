@@ -5,7 +5,9 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
+import { isLatestBriefApprovedByClient } from "@/lib/briefs/approval";
 import { runMatching } from "@/lib/matching/run";
+import { selectEligibleStudentProjects } from "@/lib/matching/pipeline";
 import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches, validateEligibleRecommendations } from "@/lib/mentor/analysis";
 import { getGitHubEvidence } from "@/lib/github";
 import { requestDecisionSchema } from "@/lib/mentor/review-schema";
@@ -21,7 +23,7 @@ function fail(path: string, message: string): never {
 async function loadAssignedRequest({ supabase, user }: MentorSession, requestId: string, path: string) {
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, status, assigned_mentor_id")
+    .select("id, status, assigned_mentor_id, created_by")
     .eq("id", requestId)
     .maybeSingle();
   if (!request || request.assigned_mentor_id !== user.id) {
@@ -105,12 +107,12 @@ export async function runMatchingAction(formData: FormData) {
 
   const { data: briefRow } = await session.supabase
     .from("project_briefs")
-    .select("id, content, approval_status")
+    .select("id, version, content, approval_status, approved_by, approved_at")
     .eq("client_request_id", id.data)
     .order("version", { ascending: false })
     .limit(1)
     .maybeSingle();
-  if (!briefRow || briefRow.approval_status !== "approved") {
+  if (!briefRow || !isLatestBriefApprovedByClient([briefRow], request.created_by)) {
     fail(path, "The latest brief needs client approval before matching can run.");
   }
 
@@ -119,7 +121,7 @@ export async function runMatchingAction(formData: FormData) {
 
   const result = await runMatching(id.data, briefRow.id, brief.data);
   if (result.error) fail(path, result.error);
-  if (result.count === 0) fail(path, "No student projects are available to match.");
+  if (result.count === 0) fail(path, "No active real student submissions are available to match. Sample projects are excluded.");
 
   revalidatePath(path);
   redirect(`${path}?notice=${encodeURIComponent("Matching re-run. Earlier decisions were reset.")}`);
@@ -189,19 +191,18 @@ export async function analyzeMatchesAction(formData: FormData) {
     .select("student_project_id, score, classification, strengths, gaps, unknowns, critical_flags, completeness")
     .eq("client_request_id", id.data)
     .neq("classification", "critical_gap")
-    .order("score", { ascending: false })
-    .limit(8);
+    .order("score", { ascending: false });
   if (!request) fail(path, "Could not load this client request.");
   if (!matches?.length) fail(path, "There are no eligible projects to recommend. Run deterministic matching or review its critical gaps first.");
 
   const projectIds = matches.map((match) => match.student_project_id);
   const { data: projects } = await session.supabase
     .from("student_projects")
-    .select("id, owner_id, title, summary, domain, technologies, capabilities, maturity, github_url, demo_url, is_demo")
+    .select("id, owner_id, title, summary, domain, technologies, capabilities, maturity, github_url, demo_url, is_demo, archived_at")
     .in("id", projectIds);
   const projectRows = projects ?? [];
   projectRows.sort((a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id));
-  const realProjectRows = projectRows.filter((project) => !project.is_demo);
+  const realProjectRows = selectEligibleStudentProjects(projectRows);
   if (!realProjectRows.length) fail(path, "No real student projects are currently eligible for AI recommendations.");
   const ownerIds = Array.from(new Set(realProjectRows.flatMap((project) => project.owner_id ? [project.owner_id] : [])));
   const { data: studentProfiles } = ownerIds.length
@@ -314,11 +315,19 @@ export async function decideMatchAction(formData: FormData) {
   const { supabase, user } = session;
   const { data: match } = await supabase
     .from("match_results")
-    .select("id, classification")
+    .select("id, classification, student_project_id")
     .eq("id", matchId.data)
     .eq("client_request_id", requestId.data)
     .maybeSingle();
   if (!match) fail(path, "Match not found.");
+  const { data: project } = await supabase
+    .from("student_projects")
+    .select("id, is_demo, archived_at")
+    .eq("id", match.student_project_id)
+    .maybeSingle();
+  if (!project || selectEligibleStudentProjects([project]).length === 0) {
+    fail(path, "Only active real student projects can receive mentor decisions.");
+  }
   if (decision === "approved" && match.classification === "critical_gap") {
     fail(path, "A match with a critical gap cannot be approved.");
   }

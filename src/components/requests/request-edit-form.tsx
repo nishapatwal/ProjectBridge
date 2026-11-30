@@ -57,7 +57,7 @@ export function RequestEditForm({ request, error }: { request: RequestEditData; 
 
       <p className={ui.hint}>
         To change the technical requirements used for matching,{" "}
-        <Link href={`/client/requests/${request.id}`} className="text-indigo-300 hover:text-indigo-200">
+        <Link href={`/client/requests/${request.id}/brief`} className="text-indigo-300 hover:text-indigo-200">
           edit the project brief
         </Link>
         .

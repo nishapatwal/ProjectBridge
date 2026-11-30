@@ -99,6 +99,9 @@ export function RequestOverview({ request }: { request: RequestOverviewData }) {
           <Link href={`/client/requests/${request.id}?edit=1`} className={`${ui.secondaryButton} inline-block`}>
             Edit request details
           </Link>
+          <Link href={`/client/requests/${request.id}/brief`} className={`${ui.secondaryButton} inline-block`}>
+            Edit project brief
+          </Link>
 
           <details>
             <summary className="cursor-pointer text-sm text-red-300">Withdraw request</summary>

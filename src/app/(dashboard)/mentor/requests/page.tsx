@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { requireRole } from "@/lib/auth";
 import { ui, formatDate, statusLabel } from "@/lib/ui";
+import { isLatestBriefApprovedByClient, requestStatusForLatestBrief } from "@/lib/briefs/approval";
 
 export default async function MentorRequestsPage({
   searchParams,
@@ -11,10 +12,35 @@ export default async function MentorRequestsPage({
 
   const { data: requests, error } = await supabase
     .from("client_requests")
-    .select("id, title, status, assigned_mentor_id, created_at")
+    .select("id, title, status, assigned_mentor_id, created_by, created_at")
     .order("created_at", { ascending: false });
 
   const allRequests = requests ?? [];
+  const requestIds = allRequests.map((request) => request.id);
+  const { data: briefRows } = requestIds.length
+    ? await supabase
+        .from("project_briefs")
+        .select("client_request_id, version, approval_status, approved_by, approved_at")
+        .in("client_request_id", requestIds)
+        .order("version", { ascending: false })
+    : { data: [] };
+  const latestBriefByRequest = new Map<string, NonNullable<typeof briefRows>[number]>();
+  for (const brief of briefRows ?? []) {
+    if (!latestBriefByRequest.has(brief.client_request_id)) {
+      latestBriefByRequest.set(brief.client_request_id, brief);
+    }
+  }
+  const displayStatusByRequest = new Map(allRequests.map((request) => [
+    request.id,
+    requestStatusForLatestBrief(
+      request.status,
+      isLatestBriefApprovedByClient(
+        latestBriefByRequest.has(request.id) ? [latestBriefByRequest.get(request.id)!] : [],
+        request.created_by,
+      ),
+      Boolean(request.assigned_mentor_id),
+    ),
+  ]));
   const q = searchParams.q?.trim().toLowerCase() ?? "";
   const allowedStatuses = new Set([
     "draft", "submitted", "under_review", "needs_clarification", "revision_requested",
@@ -22,7 +48,7 @@ export default async function MentorRequestsPage({
   ]);
   const statusFilter = allowedStatuses.has(searchParams.status ?? "") ? searchParams.status : "";
   const visibleRequests = allRequests.filter((request) =>
-    (!q || request.title.toLowerCase().includes(q)) && (!statusFilter || request.status === statusFilter),
+    (!q || request.title.toLowerCase().includes(q)) && (!statusFilter || displayStatusByRequest.get(request.id) === statusFilter),
   );
   const metrics = [
     { label: "Total requests", value: allRequests.length },
@@ -81,7 +107,7 @@ export default async function MentorRequestsPage({
             <Link href={`/mentor/requests/${request.id}`} className={`${ui.card} block hover:border-slate-700`}>
               <div className="flex items-center justify-between gap-3">
                 <span className="font-medium text-white">{request.title}</span>
-                <span className={ui.badge}>{statusLabel(request.status)}</span>
+                <span className={ui.badge}>{statusLabel(displayStatusByRequest.get(request.id) ?? request.status)}</span>
               </div>
               <p className="mt-1 text-xs text-slate-500">
                 {request.assigned_mentor_id === user.id ? "Assigned to you" : "Unassigned"} · Submitted{" "}

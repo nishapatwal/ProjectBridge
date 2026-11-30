@@ -8,6 +8,7 @@ const hintClass = "mt-1 text-xs text-slate-500";
 
 export default async function NewRequestPage({ searchParams }: { searchParams: { error?: string } }) {
   await requireRole("client");
+  const creationKey = crypto.randomUUID();
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -26,6 +27,7 @@ export default async function NewRequestPage({ searchParams }: { searchParams: {
       )}
 
       <form action={createRequestAction} className="space-y-5 rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+        <input type="hidden" name="creationKey" value={creationKey} />
         <div>
           <label htmlFor="title" className={labelClass}>Problem title *</label>
           <input id="title" name="title" required minLength={5} maxLength={150} className={inputClass}

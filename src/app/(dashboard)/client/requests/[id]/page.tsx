@@ -1,12 +1,13 @@
 import { notFound } from "next/navigation";
+import Link from "next/link";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
-import { BRIEF_FIELDS, briefSchema, INTENDED_USES } from "@/lib/briefs/schema";
+import { briefSchema } from "@/lib/briefs/schema";
 import { ui, statusLabel, formatDateTime } from "@/lib/ui";
 import { createServiceClient } from "@/lib/supabase/service";
 import { RequestOverview } from "@/components/requests/request-overview";
 import { RequestEditForm } from "@/components/requests/request-edit-form";
-import { saveBriefAction } from "../actions";
+import { retryRequestSetupAction } from "../actions";
 
 const SOURCE_LABELS: Record<string, { label: string; style: string; title: string }> = {
   demo_fallback: {
@@ -122,7 +123,14 @@ export default async function ClientRequestPage({
     .select("*")
     .eq("client_request_id", request.id);
 
-  const matches = [...(matchRows ?? [])].sort((a, b) => {
+  // Weak matches add noise. Show a result only when it scores reasonably and has no blocking gap.
+  const MIN_RELEVANT_SCORE = 35;
+  const allMatches = matchRows ?? [];
+  const relevantMatches = allMatches.filter(
+    (match) => Number(match.score) >= MIN_RELEVANT_SCORE && match.classification !== "critical_gap",
+  );
+  const hiddenCount = allMatches.length - relevantMatches.length;
+  const matches = [...relevantMatches].sort((a, b) => {
     const aCritical = a.classification === "critical_gap" ? 1 : 0;
     const bCritical = b.classification === "critical_gap" ? 1 : 0;
     if (aCritical !== bCritical) return aCritical - bCritical;
@@ -187,67 +195,61 @@ export default async function ClientRequestPage({
 
       {searchParams.error && <p role="alert" className={ui.error}>{searchParams.error}</p>}
       {searchParams.notice && <p role="status" className={ui.notice}>{searchParams.notice}</p>}
+      {request.status !== "closed" && !requestVersions?.some((version) => version.version === 1) && parsedBrief?.success && (
+        <div className={`${ui.card} flex flex-wrap items-center justify-between gap-3`}>
+          <p className="text-sm text-amber-200">The request history snapshot is missing. The brief is preserved.</p>
+          <form action={retryRequestSetupAction}>
+            <input type="hidden" name="requestId" value={request.id} />
+            <button type="submit" className={ui.secondaryButton}>Retry request setup</button>
+          </form>
+        </div>
+      )}
 
       {request.status === "closed" ? (
         <p className="text-sm text-slate-400">This request was withdrawn, so the brief is read-only.</p>
       ) : parsedBrief?.success ? (
-        <form action={saveBriefAction} className={`${ui.card} space-y-4`}>
-          <input type="hidden" name="requestId" value={request.id} />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold text-white">Project brief (version {latest?.version})</h2>
-            {latest && SOURCE_LABELS[latest.source] && (
-              <span
-                title={SOURCE_LABELS[latest.source].title}
-                className={`rounded px-2 py-0.5 text-xs ${SOURCE_LABELS[latest.source].style}`}
-              >
-                {SOURCE_LABELS[latest.source].label}
-              </span>
-            )}
+        <section className={`${ui.card} space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-white">Project brief · version {latest?.version}</h2>
+              <p className="mt-1 text-xs text-slate-400">
+                {latest && SOURCE_LABELS[latest.source]?.label} · {statusLabel(latest?.approval_status ?? "draft")}
+              </p>
+            </div>
+            <Link href={`/client/requests/${request.id}/brief`} className={ui.secondaryButton}>Edit project brief</Link>
           </div>
-
-          {BRIEF_FIELDS.map((field) => {
-            const raw = parsedBrief.data[field.key];
-            const value = Array.isArray(raw) ? raw.join("\n") : (raw ?? "");
-            return (
-              <div key={field.key}>
-                <label htmlFor={field.key} className={ui.label}>{field.label}</label>
-                {field.kind === "list" || field.kind === "area" ? (
-                  <textarea id={field.key} name={field.key} defaultValue={value}
-                    rows={field.kind === "area" ? 4 : 3} className={ui.input} />
-                ) : field.kind === "intendedUse" ? (
-                  <select id={field.key} name={field.key} defaultValue={value} className={ui.input}>
-                    {INTENDED_USES.map((use) => (
-                      <option key={use} value={use}>{use}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input id={field.key} name={field.key} type={field.kind === "date" ? "date" : "text"}
-                    defaultValue={value} className={ui.input} />
-                )}
-                {field.hint && <p className={ui.hint}>{field.hint}</p>}
-              </div>
-            );
-          })}
-
-          <div className="flex flex-wrap gap-3 pt-2">
-            <button type="submit" name="intent" value="save" className={ui.secondaryButton}>
-              Save draft
-            </button>
-            <button type="submit" name="intent" value="approve" className={ui.primaryButton}>
-              Approve and find matches
-            </button>
-          </div>
-          <p className={ui.hint}>
-            Approving scores every student project against this brief and shows the ranked results below.
-          </p>
-        </form>
+          <h3 className="font-medium text-slate-100">{parsedBrief.data.title}</h3>
+          <p className="whitespace-pre-wrap text-sm text-slate-300">{parsedBrief.data.problemSummary}</p>
+          {parsedBrief.data.requiredTechnologies.length > 0 && (
+            <p className="text-sm text-slate-400">
+              Required technologies: {parsedBrief.data.requiredTechnologies.join(", ")}
+            </p>
+          )}
+        </section>
       ) : (
-        <p className="text-sm text-slate-400">No valid brief is available yet. Please reload the page.</p>
+        <div className="space-y-3">
+          <p className="text-sm text-amber-200">
+            {searchParams.error ?? "No valid brief is available yet. Your request is saved; complete its history and brief setup to continue."}
+          </p>
+          <form action={retryRequestSetupAction}>
+            <input type="hidden" name="requestId" value={request.id} />
+            <button type="submit" className={ui.secondaryButton}>Retry request setup</button>
+          </form>
+          <Link href={`/client/requests/${request.id}/brief`} className="ml-3 text-sm text-indigo-300 hover:text-indigo-200">
+            Open project brief editor
+          </Link>
+        </div>
       )}
 
       {request.status !== "closed" && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold text-white">Matching projects</h2>
+          {hiddenCount > 0 && (
+            <p className="text-sm text-slate-400">
+              Showing {matches.length} relevant {matches.length === 1 ? "project" : "projects"}. {hiddenCount} weaker{" "}
+              {hiddenCount === 1 ? "match was" : "matches were"} hidden.
+            </p>
+          )}
           {["submitted", "under_review", "revision_requested", "rejected", "needs_clarification"].includes(request.status) && (
             <p className="rounded-md border border-amber-500/30 bg-amber-950/30 p-3 text-sm text-amber-200">
               These match results may belong to an earlier request or brief version. Approve the latest brief to refresh them.

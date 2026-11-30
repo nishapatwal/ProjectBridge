@@ -79,7 +79,38 @@ const MATURITY_RANK: Record<Maturity, number> = {
 // Minimum maturity rank that suits each intended use.
 const NEEDED_RANK = { experiment: 1, pilot: 2, production: 3 } as const;
 
+const TECH_ALIASES: Record<string, string> = {
+  js: "javascript",
+  ecmascript: "javascript",
+  es6: "javascript",
+  "es6+": "javascript",
+  html5: "html",
+  css3: "css",
+  ts: "typescript",
+  reactjs: "react",
+  "react.js": "react",
+  nodejs: "node",
+  "node.js": "node",
+  nextjs: "next",
+  "next.js": "next",
+  postgres: "postgresql",
+  mongo: "mongodb",
+};
+
+// Compare technology names loosely: lowercase, drop version notes in brackets, then map common aliases.
+export function normalizeTech(value: string): string {
+  const base = value
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const compact = base.replace(/\.js$/, "");
+  return TECH_ALIASES[base] ?? TECH_ALIASES[compact] ?? compact;
+}
+
 const norm = (s: string) => s.trim().toLowerCase();
+const normTech = (s: string) => normalizeTech(s);
+const uniqTech = (xs: string[]) => Array.from(new Set(xs.map(normTech).filter(Boolean)));
 const uniq = (xs: string[]) => Array.from(new Set(xs.map(norm).filter(Boolean)));
 const tokens = (s: string) =>
   uniq(s.split(/[^a-zA-Z0-9]+/).filter((t) => t.length > 2 && !STOP_WORDS.has(t.toLowerCase())));
@@ -89,9 +120,9 @@ function unknownCriterion(key: CriterionKey, reason: string): CriterionResult {
 }
 
 function scoreTechnology(brief: BriefInput, p: CandidateProject): CriterionResult {
-  const required = uniq(brief.requiredTechnologies);
-  const preferred = uniq(brief.preferredTechnologies);
-  const have = new Set(uniq(p.technologies));
+  const required = uniqTech(brief.requiredTechnologies);
+  const preferred = uniqTech(brief.preferredTechnologies);
+  const have = new Set(uniqTech(p.technologies));
 
   if (required.length === 0 && preferred.length === 0) {
     return unknownCriterion("technology", "The approved brief lists no technologies.");
