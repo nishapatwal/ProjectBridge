@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ui, formatDate, formatDateTime } from "@/lib/ui";
+import { clientRequestProgressStep, type MatchReviewProgress } from "@/lib/matching/client-results";
 import { withdrawRequestAction } from "@/app/(dashboard)/client/requests/actions";
 
 export interface RequestOverviewData {
@@ -21,15 +22,22 @@ const NEXT_HINTS = [
   "Review the mentor's decision and feedback below.",
 ];
 
-function currentStep(status: string): number {
-  if (["under_review", "brief_approved", "matched"].includes(status)) return 1;
-  if (["approved", "rejected", "revision_requested"].includes(status)) return 2;
-  return 0;
-}
-
-export function RequestOverview({ request }: { request: RequestOverviewData }) {
+export function RequestOverview({
+  request,
+  matchingReviewProgress,
+}: {
+  request: RequestOverviewData;
+  matchingReviewProgress: MatchReviewProgress;
+}) {
   const closed = request.status === "closed";
-  const step = currentStep(request.status);
+  const step = clientRequestProgressStep(request.status, matchingReviewProgress);
+  const progressHint = ["approved", "rejected", "revision_requested"].includes(request.status)
+    ? NEXT_HINTS[2]
+    : matchingReviewProgress === "pending"
+    ? "A mentor is reviewing generated project matches."
+    : matchingReviewProgress === "complete"
+      ? "Mentor review of generated matches is complete. Any approved matches appear below."
+      : NEXT_HINTS[step];
 
   return (
     <section className={`${ui.card} space-y-5`}>
@@ -55,7 +63,7 @@ export function RequestOverview({ request }: { request: RequestOverviewData }) {
               </li>
             ))}
           </ol>
-          <p className="text-sm text-slate-400">{NEXT_HINTS[step]}</p>
+          <p className="text-sm text-slate-400">{progressHint}</p>
         </div>
       )}
 

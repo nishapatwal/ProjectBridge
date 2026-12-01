@@ -15,6 +15,7 @@ import {
 } from "../actions";
 import { getGitHubEvidence, type GitHubRepository } from "@/lib/github";
 import { selectEligibleStudentProjects, splitMentorShortlist } from "@/lib/matching/pipeline";
+import { validateSingleRelevanceAssessment } from "@/lib/mentor/matching-relevance";
 import {
   matchExplanationSchema,
   repositoryRecommendationSchema,
@@ -96,7 +97,7 @@ export default async function MentorRequestPage({
 
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, title, status, assigned_mentor_id, created_by, mentor_note, raw_problem_description, intake, deadline, budget_note, created_at, updated_at")
+    .select("id, title, status, assigned_mentor_id, created_by, mentor_note, raw_problem_description, intake, deadline, budget_note, created_at, updated_at, matching_brief_id, matching_completed_at")
     .eq("id", params.id)
     .maybeSingle();
   if (!request) notFound();
@@ -107,7 +108,7 @@ export default async function MentorRequestPage({
   const [{ data: latestBrief }, { data: requestVersions }, { data: reviewRows }] = await Promise.all([
     supabase
       .from("project_briefs")
-      .select("version, content, source, approval_status, approved_by, approved_at, created_at")
+      .select("id, version, content, source, approval_status, approved_by, approved_at, created_at")
       .eq("client_request_id", request.id)
       .order("version", { ascending: false })
       .limit(1)
@@ -127,9 +128,23 @@ export default async function MentorRequestPage({
   ]);
   const brief = latestBrief ? briefSchema.safeParse(latestBrief.content) : null;
   const latestBriefApproved = isLatestBriefApprovedByClient(latestBrief ? [latestBrief] : [], request.created_by);
+  const matchingCompletedForLatestBrief = Boolean(
+    latestBrief && request.matching_brief_id === latestBrief.id && request.matching_completed_at,
+  );
   const reviews = (reviewRows ?? []) as StoredReview[];
 
-  const { data: matchRows } = await supabase.from("match_results").select("*").eq("client_request_id", request.id);
+  const { data: matchRows, error: matchRowsError } = latestBrief?.id && latestBriefApproved && brief?.success
+    && request.matching_brief_id === latestBrief.id && request.matching_completed_at
+    ? await supabase.from("match_results").select("*")
+        .eq("client_request_id", request.id)
+        .eq("brief_id", latestBrief.id)
+    : { data: [] };
+  if (matchRowsError) {
+    console.error("Mentor matching results could not be loaded", {
+      stage: "mentor_match_result_lookup",
+      category: matchRowsError.code ?? "database_error",
+    });
+  }
 
   const storedMatches = [...(matchRows ?? [])].sort((a, b) => {
     const aCritical = a.classification === "critical_gap" ? 1 : 0;
@@ -139,15 +154,38 @@ export default async function MentorRequestPage({
   });
 
   const storedProjectIds = storedMatches.map((match) => match.student_project_id);
-  const { data: storedProjectRows } = storedProjectIds.length
+  const { data: storedProjectRows, error: storedProjectRowsError } = storedProjectIds.length
     ? await supabase
         .from("student_projects")
         .select("id, owner_id, title, domain, capabilities, summary, technologies, maturity, github_url, demo_url, is_demo, archived_at")
         .in("id", storedProjectIds)
     : { data: [] };
+  if (storedProjectRowsError) {
+    console.error("Mentor matching projects could not be loaded", {
+      stage: "mentor_student_project_lookup",
+      category: storedProjectRowsError.code ?? "database_error",
+    });
+  }
+  const matchingResultsQueryFailed = Boolean(matchRowsError || storedProjectRowsError);
   const projectRows = selectEligibleStudentProjects(storedProjectRows ?? []);
   const eligibleProjectIds = new Set(projectRows.map((project) => project.id));
-  const matches = storedMatches.filter((match) => eligibleProjectIds.has(match.student_project_id));
+  const projectByCandidateId = new Map(projectRows.map((project) => [project.id, project]));
+  const matches = storedMatches.filter((match) => {
+    if (!eligibleProjectIds.has(match.student_project_id)) return false;
+    const project = projectByCandidateId.get(match.student_project_id);
+    const storedScores = match.criterion_scores as { aiRelevance?: unknown } | null;
+    const aiAssessment = project
+      ? validateSingleRelevanceAssessment(storedScores?.aiRelevance, {
+        id: project.id,
+        title: project.title,
+        summary: project.summary,
+        domain: project.domain,
+        capabilities: project.capabilities ?? [],
+        technologies: project.technologies ?? [],
+      })
+      : null;
+    return aiAssessment?.is_relevant === true;
+  });
   const projectIds = matches.map((match) => match.student_project_id);
   const orderedProjectRows = [...(projectRows ?? [])].sort(
     (a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id),
@@ -179,6 +217,16 @@ export default async function MentorRequestPage({
       projectTitle?: string;
       criteria?: StoredCriterion[];
       nextSteps?: string[];
+      aiRelevance?: {
+        relevance_score: number;
+        domain_alignment: string;
+        functional_alignment: string;
+        matched_requirements: string[];
+        missing_requirements: string[];
+        critical_gaps: string[];
+        reason: string;
+        evidence: Array<{ source: string; quote: string }>;
+      };
     };
     const badge = CLASS_STYLES[match.classification] ?? CLASS_STYLES.weak;
     const project = projectById.get(match.student_project_id);
@@ -290,6 +338,19 @@ export default async function MentorRequestPage({
         <Bullets title="Strengths" items={match.strengths} tone="text-emerald-400" />
         <Bullets title="Gaps" items={match.gaps} tone="text-amber-400" />
         <Bullets title="Unknown information" items={match.unknowns} tone="text-slate-400" />
+        {details.aiRelevance && (
+          <section className="space-y-2 rounded-md border border-indigo-500/20 bg-indigo-950/20 p-3">
+            <p className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+              Gemini relevance estimate: {details.aiRelevance.relevance_score}/100 · advisory only
+            </p>
+            <p className="text-sm text-slate-300">Domain: {details.aiRelevance.domain_alignment} · Functional: {details.aiRelevance.functional_alignment}</p>
+            <p className="text-sm text-slate-300">{details.aiRelevance.reason}</p>
+            <Bullets title="AI-supported requirements" items={details.aiRelevance.matched_requirements} tone="text-emerald-300" />
+            <Bullets title="AI-identified missing requirements" items={details.aiRelevance.missing_requirements} tone="text-amber-300" />
+            <Bullets title="AI-identified critical gaps" items={details.aiRelevance.critical_gaps} tone="text-red-300" />
+            <Bullets title="Quoted project evidence" items={details.aiRelevance.evidence.map(({ source, quote }) => `${source}: “${quote}”`)} tone="text-slate-400" />
+          </section>
+        )}
         <Bullets title="Recommended next steps" items={details.nextSteps} tone="text-indigo-400" />
 
         <p className="border-t border-slate-800/80 pt-3 text-xs text-slate-500">
@@ -431,7 +492,7 @@ export default async function MentorRequestPage({
         <form action={runMatchingAction} className={`${ui.card} space-y-2`}>
           <input type="hidden" name="requestId" value={request.id} />
           <h2 className="text-lg font-semibold text-white">Student project matching</h2>
-          <p className={ui.subtitle}>The existing deterministic engine ranks current, unarchived student projects and keeps critical gaps visible.</p>
+          <p className={ui.subtitle}>Gemini evaluates domain, functionality, and cited project evidence across active student projects. Deterministic scoring ranks candidates and records criteria, gaps, completeness, and critical requirements; Gemini cannot change scores or approve candidates.</p>
           <button type="submit" className={ui.secondaryButton}>
             {matches.length > 0 ? "Re-run matching" : "Find student project matches"}
           </button>
@@ -485,6 +546,7 @@ export default async function MentorRequestPage({
           </section>;
         }
         if (kind === "match_explanations") {
+          if (review.payload.briefId !== latestBrief?.id) return null;
           const parsedExplanations = matchExplanationSchema.safeParse({ explanations: review.payload.explanations });
           if (!parsedExplanations.success) {
             return <p key={review.id} role="alert" className={ui.error}>Stored match explanations failed validation and cannot be displayed.</p>;
@@ -588,17 +650,27 @@ export default async function MentorRequestPage({
         </details>
       )}
 
-      {matches.length > 0 && (
+      {isMine && open && latestBriefApproved && (
         <section className="space-y-4">
           <div>
             <h2 className="text-xl font-bold text-white">Shortlist</h2>
-            <p className={ui.subtitle}>
-              Top {shortlist.length} of {matches.length} evaluated projects with no critical gap. You can approve one or more.
-            </p>
+            {matchingCompletedForLatestBrief && matches.length > 0 && (
+              <p className={ui.subtitle}>
+                {matches.length} candidates passed Gemini relevance and evidence validation. {shortlist.length} have no deterministic blocking gap and are eligible for mentor decision; review AI-identified gaps on each project.
+              </p>
+            )}
           </div>
-          {shortlist.length === 0 && (
+          {matchingResultsQueryFailed ? (
+            <p className="text-sm text-amber-300">Matching results could not be loaded. Refresh the page or retry matching.</p>
+          ) : !searchParams.error && !matchingCompletedForLatestBrief && request.matching_brief_id === latestBrief?.id ? (
+            <p className="text-sm text-amber-300">Matching analysis could not be completed or saved. No current recommendations are available; retry matching.</p>
+          ) : !matchingCompletedForLatestBrief ? (
+            <p className="text-sm text-slate-400">Matching has not been generated for the latest approved brief yet.</p>
+          ) : matches.length === 0 ? (
+            <p className="text-sm text-slate-400">No relevant student projects found for this request yet.</p>
+          ) : shortlist.length === 0 ? (
             <p className="text-sm text-slate-400">Every candidate has a critical gap. Consider returning the request.</p>
-          )}
+          ) : null}
           {shortlist.map((match, index) => renderCard(match, index + 1))}
 
           {others.length > 0 && (

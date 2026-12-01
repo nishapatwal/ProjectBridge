@@ -73,7 +73,7 @@ describe("Student GitHub project suggestions", () => {
     assert.deepEqual(result.capabilities, ["inventory tracking", "low-stock alerts"]);
   });
 
-  it("preserves GitHub metadata and reports a safe AI failure after one AI request", async () => {
+  it("preserves GitHub metadata and reports a safe AI failure after retrying unavailable AI", async () => {
     process.env.GEMINI_API_KEY = "test-key-not-a-secret";
     let aiRequests = 0;
     global.fetch = async (input) => {
@@ -91,7 +91,7 @@ describe("Student GitHub project suggestions", () => {
     if (!result.ok) return;
     assert.equal(result.source, "github");
     assert.equal(result.aiError, "Gemini is temporarily unavailable.");
-    assert.equal(aiRequests, 1);
+    assert.equal(aiRequests, 3);
     assert.deepEqual(result.technologies, ["TypeScript"]);
     assert.deepEqual(result.capabilities, ["inventory management", "small business"]);
     assert.equal(result.description, "Inventory tracking for small shops.");

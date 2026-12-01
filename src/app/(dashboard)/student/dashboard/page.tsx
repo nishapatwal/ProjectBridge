@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { requireRole } from "@/lib/auth";
+import { createServiceClient } from "@/lib/supabase/service";
 import { ui } from "@/lib/ui";
 
 const MATURITY_LABELS: Record<string, string> = {
@@ -32,6 +33,23 @@ export default async function StudentDashboardPage({
     .eq("owner_id", user.id)
     .is("archived_at", null)
     .order("created_at", { ascending: false });
+
+  const projectIds = (projects ?? []).map((project) => project.id);
+  const { data: approvedMatches } = projectIds.length
+    ? await createServiceClient()
+      .from("match_results")
+      .select("student_project_id, brief_id, client_request:client_requests!inner(id, title, status, matching_brief_id, matching_completed_at)")
+      .in("student_project_id", projectIds)
+      .eq("mentor_status", "approved")
+    : { data: [] };
+  const matchesByProject = new Map<string, Array<{ id: string; title: string }>>();
+  for (const match of approvedMatches ?? []) {
+    const request = Array.isArray(match.client_request) ? match.client_request[0] : match.client_request;
+    if (!request || request.status !== "matched" || !request.matching_completed_at || request.matching_brief_id !== match.brief_id) continue;
+    const current = matchesByProject.get(match.student_project_id) ?? [];
+    current.push({ id: request.id, title: request.title });
+    matchesByProject.set(match.student_project_id, current);
+  }
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
@@ -74,6 +92,16 @@ export default async function StudentDashboardPage({
                 </div>
               </div>
               <p className="text-sm text-slate-300">{project.summary}</p>
+              {matchesByProject.has(project.id) && (
+                <div className="rounded-md border border-emerald-500/20 bg-emerald-950/20 p-3">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">Matched to client requests</p>
+                  <ul className="mt-1 space-y-1 text-sm text-slate-300">
+                    {matchesByProject.get(project.id)?.map((request) => (
+                      <li key={request.id}>{request.title} · mentor approved</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <div className="flex flex-wrap gap-1.5">
                 {(project.technologies ?? []).map((tech: string) => (
                   <span key={tech} className="rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-xs text-slate-300">

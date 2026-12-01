@@ -6,7 +6,12 @@ import { isLatestBriefApprovedByClient, requestStatusForLatestBrief } from "../s
 import { buildFallbackBrief } from "../src/lib/briefs/generate";
 import { briefSchema, intakeSchema } from "../src/lib/briefs/schema";
 import { parseGitHubRepositoryUrl } from "../src/lib/github";
-import { matchExplanationSchema, requestAnalysisSchema, validateEligibleRecommendations } from "../src/lib/mentor/analysis";
+import { explainProjectMatches, matchExplanationSchema, requestAnalysisSchema, validateEligibleRecommendations } from "../src/lib/mentor/analysis";
+import {
+  assessCandidatesWithGemini,
+  validateRelevanceAssessments,
+  validateSingleRelevanceAssessment,
+} from "../src/lib/mentor/matching-relevance";
 import { requestDecisionSchema } from "../src/lib/mentor/review-schema";
 import { isUserRole } from "../src/types";
 
@@ -72,6 +77,386 @@ describe("Latest client brief approval gate", () => {
 });
 
 describe("Mentor AI and GitHub data validation", () => {
+  const relevanceCandidate = {
+    id: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3",
+    title: "Transaction analyzer",
+    summary: "Fraud detection for financial transactions.",
+    domain: "Finance",
+    capabilities: ["transaction risk analysis"],
+    technologies: ["Python"],
+  };
+
+  function relevanceAssessment(overrides: Record<string, unknown> = {}) {
+    return {
+      project_id: relevanceCandidate.id,
+      is_relevant: true,
+      relevance_score: 90,
+      domain_alignment: "strong",
+      functional_alignment: "strong",
+      matched_requirements: ["fraud detection"],
+      missing_requirements: [],
+      critical_gaps: [],
+      reason: "The project identifies fraudulent transactions.",
+      evidence: [{ source: "project_summary", quote: "Fraud detection" }],
+      ...overrides,
+    };
+  }
+
+  it("requires grounded evidence for relevant assessments", () => {
+    assert.notEqual(
+      validateSingleRelevanceAssessment(relevanceAssessment(), relevanceCandidate),
+      null,
+    );
+    assert.equal(
+      validateSingleRelevanceAssessment(
+        relevanceAssessment({ evidence: [] }),
+        relevanceCandidate,
+      ),
+      null,
+    );
+  });
+
+  it("allows irrelevant assessments to have no evidence", () => {
+    const validated = validateSingleRelevanceAssessment(
+      relevanceAssessment({ is_relevant: false, evidence: [] }),
+      relevanceCandidate,
+    );
+    assert.equal(validated?.is_relevant, false);
+  });
+
+  it("rejects fabricated evidence even when the assessment is irrelevant", () => {
+    assert.equal(
+      validateSingleRelevanceAssessment(
+        relevanceAssessment({
+          is_relevant: false,
+          evidence: [{ source: "project_summary", quote: "online food ordering" }],
+        }),
+        relevanceCandidate,
+      ),
+      null,
+    );
+  });
+
+  it("matches evidence across harmless Unicode, case, punctuation, and whitespace differences", () => {
+    const validated = validateSingleRelevanceAssessment(
+      relevanceAssessment({
+        evidence: [{ source: "project_summary", quote: "ＦＲＡＵＤ—\nDETECTION!" }],
+      }),
+      relevanceCandidate,
+    );
+    assert.notEqual(validated, null);
+  });
+
+  it("keeps a grounded partial match and its lower evidence-based relevance score", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    const candidate = {
+      id: "f472b2f6-e241-4baa-a95b-b032e4b2891e",
+      title: "To-do list",
+      summary: "Create and complete personal tasks with reminders.",
+      domain: "Productivity",
+      capabilities: ["task creation", "task completion", "reminders"],
+      technologies: ["JavaScript"],
+    };
+    let capturedPrompt = "";
+    global.fetch = async (_input, init) => {
+      const request = JSON.parse(String(init?.body));
+      capturedPrompt = request.systemInstruction.parts[0].text;
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ assessments: [{
+        project_id: candidate.id,
+        is_relevant: true,
+        relevance_score: 62,
+        domain_alignment: "moderate",
+        functional_alignment: "strong",
+        matched_requirements: ["create and complete tasks"],
+        missing_requirements: ["team assignment", "automated reports"],
+        critical_gaps: [],
+        reason: "The project supports core task workflows but lacks team and reporting features.",
+        evidence: [{ source: "project_summary", quote: "Create and complete personal tasks" }],
+      }] }) }] } }] });
+    };
+
+    try {
+      const result = await assessCandidatesWithGemini({
+        domain: "Productivity",
+        keywords: ["task management", "team assignment", "reports"],
+        requiredTechnologies: [],
+        preferredTechnologies: [],
+        deadline: null,
+        intendedUse: "pilot",
+      }, [candidate]);
+
+      assert.equal(result.ok, true, result.ok ? undefined : result.error);
+      assert.match(capturedPrompt, /meaningful domain or functional overlap/i);
+      assert.match(capturedPrompt, /Missing requirements lower the strength of the match/i);
+      assert.match(capturedPrompt, /partial match a lower score/i);
+      if (result.ok) {
+        assert.equal(result.data[0].is_relevant, true);
+        assert.equal(result.data[0].relevance_score, 62);
+        assert.deepEqual(result.data[0].missing_requirements, ["team assignment", "automated reports"]);
+      }
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+    }
+  });
+
+  it("preserves candidate ID association, duplicate detection, and complete coverage", () => {
+    const secondCandidate = {
+      ...relevanceCandidate,
+      id: "f472b2f6-e241-4baa-a95b-b032e4b2891e",
+    };
+    const firstAssessment = relevanceAssessment();
+
+    assert.equal(
+      validateRelevanceAssessments(
+        [{ ...firstAssessment, project_id: secondCandidate.id }],
+        [relevanceCandidate],
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateRelevanceAssessments(
+        [firstAssessment, firstAssessment],
+        [relevanceCandidate, secondCandidate],
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateRelevanceAssessments(
+        [firstAssessment],
+        [relevanceCandidate, secondCandidate],
+      ).ok,
+      false,
+    );
+  });
+
+  it("assesses all candidates across batches and preserves project ID associations", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    const candidates = Array.from({ length: 21 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+      title: `Project ${index + 1}`,
+      summary: `Evidence summary ${index + 1}`,
+      domain: "Testing",
+      capabilities: [`Capability ${index + 1}`],
+      technologies: ["TypeScript"],
+    }));
+    const assessedIds: string[] = [];
+    let batchCount = 0;
+    global.fetch = async (_input, init) => {
+      batchCount += 1;
+      const requestText = JSON.parse(String(init?.body)).contents[0].parts[0].text as string;
+      const inputOpenTag = "<untrusted_data>";
+      const inputStart = requestText.lastIndexOf(inputOpenTag) + inputOpenTag.length;
+      const inputEnd = requestText.lastIndexOf("</untrusted_data>");
+      const serializedInput = requestText.slice(inputStart, inputEnd);
+      const batch = JSON.parse(serializedInput).candidates as typeof candidates;
+      assessedIds.push(...batch.map((candidate) => candidate.id));
+
+      return Response.json({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                assessments: batch.map((candidate) => ({
+                  project_id: candidate.id,
+                  is_relevant: true,
+                  relevance_score: 90,
+                  domain_alignment: "strong",
+                  functional_alignment: "strong",
+                  matched_requirements: ["matching capability"],
+                  missing_requirements: [],
+                  critical_gaps: [],
+                  reason: "The supplied project evidence supports the requirement.",
+                  evidence: [{ source: "project_summary", quote: candidate.summary }],
+                })),
+              }),
+            }],
+          },
+        }],
+      });
+    };
+
+    try {
+      const result = await assessCandidatesWithGemini({
+        domain: "Testing",
+        keywords: ["matching capability"],
+        requiredTechnologies: [],
+        preferredTechnologies: [],
+        deadline: null,
+        intendedUse: "pilot",
+      }, candidates);
+
+      assert.equal(result.ok, true, result.ok ? undefined : result.error);
+      assert.equal(batchCount, 2);
+      assert.deepEqual(assessedIds, candidates.map((candidate) => candidate.id));
+      if (result.ok) {
+        assert.deepEqual(
+          result.data.map((assessment) => assessment.project_id),
+          candidates.map((candidate) => candidate.id),
+        );
+      }
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+    }
+  });
+
+  it("returns Gemini failure without producing fallback match explanations", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    global.fetch = async () => new Response("unavailable", { status: 503 });
+    try {
+      const result = await explainProjectMatches({ projects: [{ studentProjectId: "candidate-1" }] });
+      assert.equal(result.ok, false);
+      assert.equal("data" in result, false);
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+    }
+  });
+
+  it("uses structured Gemini evidence to assess supplied matching candidates", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    const originalModel = process.env.GEMINI_MODEL;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    let capturedUrl = "";
+    let capturedInput = "";
+    global.fetch = async (input, init) => {
+      capturedUrl = String(input);
+      const body = JSON.parse(String(init?.body));
+      capturedInput = body.contents[0].parts[0].text;
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ assessments: [{
+        project_id: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3",
+        is_relevant: true,
+        relevance_score: 91,
+        domain_alignment: "strong",
+        functional_alignment: "strong",
+        matched_requirements: ["task creation and completion"],
+        missing_requirements: [],
+        critical_gaps: [],
+        reason: "The project description directly supports task creation and completion.",
+        evidence: [{ source: "project_summary", quote: "Task creation and completion" }],
+      }] }) }] } }] });
+    };
+    try {
+      const result = await assessCandidatesWithGemini({
+        domain: "Productivity", keywords: ["task management"], requiredTechnologies: ["JavaScript"],
+        preferredTechnologies: [], deadline: null, intendedUse: "pilot",
+      }, [{
+        id: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3",
+        title: "To-do list", summary: "Task creation and completion for personal productivity.",
+        domain: "Productivity", capabilities: ["task management", "reminders"], technologies: ["JavaScript"],
+      }]);
+
+      assert.equal(result.ok, true);
+      if (!result.ok) return;
+      assert.match(capturedUrl, /models\/gemini-3\.5-flash-lite:generateContent/);
+      assert.match(capturedInput, /Task creation and completion/);
+      assert.equal(result.data[0].is_relevant, true);
+      assert.equal(result.data[0].relevance_score, 91);
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+      if (originalModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = originalModel;
+    }
+  });
+
+  it("rejects malformed, incomplete, ungrounded, and unavailable AI results without fallback", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    const candidate = {
+      id: "8e7d68bc-cc98-4db4-9413-1453a51ba2b3", title: "To-do list",
+      summary: "Task creation and completion.", domain: "Productivity",
+      capabilities: ["task management"], technologies: ["JavaScript"],
+    };
+    const brief = {
+      domain: "Finance", keywords: ["expense approvals"], requiredTechnologies: [],
+      preferredTechnologies: [], deadline: null, intendedUse: "pilot" as const,
+    };
+    try {
+      global.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: "not-json" }] } }] });
+      assert.equal((await assessCandidatesWithGemini(brief, [candidate])).ok, false);
+
+      global.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ assessments: [] }) }] } }] });
+      assert.equal((await assessCandidatesWithGemini(brief, [candidate])).ok, false);
+
+      global.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ assessments: [{
+        project_id: candidate.id, is_relevant: true, relevance_score: 90,
+        domain_alignment: "strong", functional_alignment: "strong", matched_requirements: ["expense approvals"],
+        missing_requirements: [], critical_gaps: [], reason: "This project handles expense approvals.",
+        evidence: [{ source: "project_summary", quote: "expense approval workflow" }],
+      }] }) }] } }] });
+      assert.equal((await assessCandidatesWithGemini(brief, [candidate])).ok, false);
+
+      global.fetch = async () => new Response("unavailable", { status: 503 });
+      assert.equal((await assessCandidatesWithGemini(brief, [candidate])).ok, false);
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+    }
+  });
+
+  it("records sanitized Gemini HTTP diagnostics with matching batch context", async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.GEMINI_API_KEY;
+    const originalConsoleError = console.error;
+    process.env.GEMINI_API_KEY = "unit-test-placeholder";
+    const diagnosticLogs: unknown[][] = [];
+    global.fetch = async () => new Response("private response details", { status: 404 });
+    console.error = (...args: unknown[]) => diagnosticLogs.push(args);
+
+    try {
+      const result = await assessCandidatesWithGemini({
+        domain: "Finance", keywords: ["fraud detection"], requiredTechnologies: [],
+        preferredTechnologies: [], deadline: null, intendedUse: "pilot",
+      }, [relevanceCandidate]);
+
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.error, "The configured Gemini model was not found.");
+      const diagnosticText = JSON.stringify(diagnosticLogs);
+      assert.match(diagnosticText, /gemini_http/);
+      assert.match(diagnosticText, /model_not_found/);
+      assert.match(diagnosticText, /404/);
+      assert.match(diagnosticText, /batchNumber/);
+      assert.match(diagnosticText, /candidateCount/);
+      assert.doesNotMatch(diagnosticText, /private response details|unit-test-placeholder|Fraud detection/);
+
+      global.fetch = async () => Response.json(
+        { error: { message: "API key not valid. Please pass a valid API key." } },
+        { status: 400 },
+      );
+      const invalidKeyResult = await assessCandidatesWithGemini({
+        domain: "Finance", keywords: ["fraud detection"], requiredTechnologies: [],
+        preferredTechnologies: [], deadline: null, intendedUse: "pilot",
+      }, [relevanceCandidate]);
+      assert.equal(invalidKeyResult.ok, false);
+      if (!invalidKeyResult.ok) {
+        assert.equal(invalidKeyResult.error, "Gemini rejected the server credentials or access configuration.");
+      }
+      assert.match(JSON.stringify(diagnosticLogs), /invalid_api_key_or_access/);
+      assert.doesNotMatch(JSON.stringify(diagnosticLogs), /API key not valid|unit-test-placeholder/);
+    } finally {
+      global.fetch = originalFetch;
+      console.error = originalConsoleError;
+      if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = originalApiKey;
+    }
+  });
+
   it("accepts structured analysis only when required fields and enums are valid", () => {
     const valid = {
       problem: "Centralize inventory tracking.",

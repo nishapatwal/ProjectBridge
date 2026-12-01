@@ -3,6 +3,16 @@ import Link from "next/link";
 import { z } from "zod";
 import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
+import { isLatestBriefApprovedByClient } from "@/lib/briefs/approval";
+import {
+  clientMatchBadgeLabel,
+  clientMatchingEmptyMessage,
+  deriveClientMatchingState,
+  selectCurrentClientVisibleMatches,
+  type ClientVisibleMatch,
+} from "@/lib/matching/client-results";
+import { selectEligibleStudentProjects } from "@/lib/matching/pipeline";
+import { validateSingleRelevanceAssessment } from "@/lib/mentor/matching-relevance";
 import { ui, statusLabel, formatDateTime } from "@/lib/ui";
 import { createServiceClient } from "@/lib/supabase/service";
 import { RequestOverview } from "@/components/requests/request-overview";
@@ -78,7 +88,7 @@ export default async function ClientRequestPage({
 
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, title, status, created_by, created_at, updated_at, deadline, budget_note, raw_problem_description")
+    .select("id, title, status, created_by, created_at, updated_at, deadline, budget_note, raw_problem_description, matching_brief_id, matching_completed_at")
     .eq("id", params.id)
     .eq("created_by", user.id)
     .maybeSingle();
@@ -108,43 +118,125 @@ export default async function ClientRequestPage({
     return <RequestEditForm request={request} error={searchParams.error} />;
   }
 
-  const { data: versions } = await supabase
+  const { data: versions, error: briefQueryError } = await supabase
     .from("project_briefs")
-    .select("version, content, source, approval_status, created_at")
+    .select("id, version, content, source, approval_status, approved_by, approved_at, created_at")
     .eq("client_request_id", request.id)
     .order("version", { ascending: false });
 
   const latest = versions?.[0];
   const parsedBrief = latest ? briefSchema.safeParse(latest.content) : null;
-
-  // Ownership of this request was confirmed above, so reading its matches here is safe.
-  const { data: matchRows } = await createServiceClient()
-    .from("match_results")
-    .select("*")
-    .eq("client_request_id", request.id);
-
-  // Weak matches add noise. Show a result only when it scores reasonably and has no blocking gap.
-  const MIN_RELEVANT_SCORE = 35;
-  const allMatches = matchRows ?? [];
-  const relevantMatches = allMatches.filter(
-    (match) => Number(match.score) >= MIN_RELEVANT_SCORE && match.classification !== "critical_gap",
+  const latestBriefApproved = Boolean(
+    latest
+      && parsedBrief?.success
+      && isLatestBriefApprovedByClient(versions ?? [], user.id),
   );
-  const hiddenCount = allMatches.length - relevantMatches.length;
-  const matches = [...relevantMatches].sort((a, b) => {
+
+  let matchRows: Array<ClientVisibleMatch & {
+    criterion_scores: unknown;
+    strengths: string[];
+    gaps: string[];
+    unknowns: string[];
+    critical_flags: string[];
+    completeness: number;
+    scoring_version: string;
+    student_project_id: string;
+    projectTitle: string;
+    projectTechnologies: string[];
+  }> = [];
+  const matchingGenerated = Boolean(
+    latest && request.matching_brief_id === latest.id && request.matching_completed_at,
+  );
+  const matchingAttemptFailed = Boolean(
+    latest && request.matching_brief_id === latest.id && !request.matching_completed_at,
+  );
+  let eligibleProjectIds = new Set<string>();
+  let totalLatestResultCount: number | null = matchingGenerated ? null : 0;
+  let eligibleLatestResultCount = 0;
+  let pendingReviewCount: number | null = matchingGenerated ? null : 0;
+  let resultsQueryFailed = false;
+
+  if (!briefQueryError && latest && parsedBrief?.success && latestBriefApproved && matchingGenerated) {
+    // The owner and approved brief are verified first; privileged project metadata stays server-side.
+    const service = createServiceClient();
+    const [visibleResult, resultInventory] = await Promise.all([
+      supabase.from("match_results")
+        .select("id, brief_id, student_project_id, mentor_status, score, classification, criterion_scores, strengths, gaps, unknowns, critical_flags, completeness, scoring_version")
+        .eq("client_request_id", request.id).eq("brief_id", latest.id).eq("mentor_status", "approved"),
+      service.from("match_results")
+        .select("student_project_id, mentor_status, criterion_scores, project:student_projects!inner(id, title, summary, domain, capabilities, technologies, is_demo, archived_at)")
+        .eq("client_request_id", request.id).eq("brief_id", latest.id),
+    ]);
+    resultsQueryFailed = Boolean(visibleResult.error || resultInventory.error);
+    const allResultRows = resultInventory.data ?? [];
+    const activeRealProjects = selectEligibleStudentProjects(allResultRows.flatMap((row) => row.project));
+    const activeRealProjectById = new Map(activeRealProjects.map((project) => [project.id, project]));
+    const relevantProjectIds = new Set(Array.from(activeRealProjectById.values())
+      .filter((project) => {
+        const resultRow = allResultRows.find((row) => row.student_project_id === project.id);
+        const storedScores = resultRow?.criterion_scores as { aiRelevance?: unknown } | null;
+        return validateSingleRelevanceAssessment(storedScores?.aiRelevance, {
+          id: project.id,
+          title: project.title,
+          summary: project.summary,
+          domain: project.domain,
+          capabilities: project.capabilities ?? [],
+          technologies: project.technologies ?? [],
+        })?.is_relevant === true;
+      })
+      .map((project) => project.id));
+    eligibleProjectIds = relevantProjectIds;
+    const eligibleRows = allResultRows.filter((row) => eligibleProjectIds.has(row.student_project_id));
+    matchRows = resultsQueryFailed ? [] : (visibleResult.data ?? []).flatMap((row) => {
+      const project = activeRealProjectById.get(row.student_project_id);
+      return project ? [{
+        ...row,
+        projectTitle: project.title,
+        projectTechnologies: project.technologies ?? [],
+      }] : [];
+    });
+    totalLatestResultCount = resultsQueryFailed ? null : allResultRows.length;
+    eligibleLatestResultCount = eligibleRows.length;
+    pendingReviewCount = resultsQueryFailed
+      ? null
+      : eligibleRows.filter((row) => row.mentor_status === "pending").length;
+  }
+
+  const selectedMatches = latest
+    ? selectCurrentClientVisibleMatches(matchRows, latest.id, eligibleProjectIds)
+    : { visibleRows: [], displayedMatches: [] };
+  const matchingView = deriveClientMatchingState({
+    briefQueryFailed: Boolean(briefQueryError),
+    hasBrief: Boolean(latest),
+    briefValid: Boolean(parsedBrief?.success),
+    briefApproved: latestBriefApproved,
+    resultsQueryFailed,
+    visibleMatchCount: selectedMatches.visibleRows.length,
+    displayedMatchCount: selectedMatches.displayedMatches.length,
+    eligibleLatestResultCount,
+    totalLatestResultCount,
+    pendingReviewCount,
+    matchingGenerated,
+    matchingAttemptFailed,
+  });
+  const matches = [...selectedMatches.displayedMatches].sort((a, b) => {
     const aCritical = a.classification === "critical_gap" ? 1 : 0;
     const bCritical = b.classification === "critical_gap" ? 1 : 0;
     if (aCritical !== bCritical) return aCritical - bCritical;
     return Number(b.score) - Number(a.score);
   });
+  const requestBadge = latestBriefApproved || request.status === "matched"
+    ? clientMatchBadgeLabel(request.status, matchingView.state)
+    : statusLabel(request.status);
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div>
-        <span className={ui.badge}>{statusLabel(request.status)}</span>
+        <span className={ui.badge}>{requestBadge}</span>
         <h1 className={`mt-2 ${ui.title}`}>{request.title}</h1>
       </div>
 
-      <RequestOverview request={request} />
+      <RequestOverview request={request} matchingReviewProgress={matchingView.reviewProgress} />
 
       {requestVersions && requestVersions.length > 0 && (
         <details className={ui.card}>
@@ -244,21 +336,20 @@ export default async function ClientRequestPage({
       {request.status !== "closed" && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold text-white">Matching projects</h2>
-          {hiddenCount > 0 && (
+          {matches.length > 0 && (
             <p className="text-sm text-slate-400">
-              Showing {matches.length} relevant {matches.length === 1 ? "project" : "projects"}. {hiddenCount} weaker{" "}
-              {hiddenCount === 1 ? "match was" : "matches were"} hidden.
+              {matches.length} evaluated project{matches.length === 1 ? "" : "s"} approved by a mentor.
             </p>
           )}
-          {["submitted", "under_review", "revision_requested", "rejected", "needs_clarification"].includes(request.status) && (
+          {matchingView.reviewProgress === "pending" && matches.length > 0 && (
             <p className="rounded-md border border-amber-500/30 bg-amber-950/30 p-3 text-sm text-amber-200">
-              These match results may belong to an earlier request or brief version. Approve the latest brief to refresh them.
+              Additional results for the latest approved brief are still awaiting mentor review.
             </p>
           )}
 
           {matches.length === 0 ? (
             <p className="rounded-xl border border-dashed border-slate-700 p-6 text-sm text-slate-400">
-              No matches yet. Approve your brief to find matching projects.
+              {clientMatchingEmptyMessage(matchingView.state)}
             </p>
           ) : (
             matches.map((match, index) => {
@@ -274,7 +365,7 @@ export default async function ClientRequestPage({
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <p className="text-xs uppercase tracking-wider text-slate-500">Rank {index + 1}</p>
-                      <h3 className="text-lg font-semibold text-white">{details.projectTitle ?? "Student project"}</h3>
+                      <h3 className="text-lg font-semibold text-white">{match.projectTitle || details.projectTitle || "Student project"}</h3>
                       <span className={`mt-1.5 inline-block rounded border px-2.5 py-0.5 text-xs font-medium ${badge.style}`}>
                         {badge.label}
                       </span>
@@ -286,6 +377,10 @@ export default async function ClientRequestPage({
                       </p>
                     </div>
                   </div>
+
+                  <p className="text-sm text-slate-400">
+                    Project-listed technologies: {match.projectTechnologies.length > 0 ? match.projectTechnologies.join(", ") : "Not listed"}
+                  </p>
 
                   <BulletList title="Critical requirement not met" items={match.critical_flags} tone="text-red-400" />
 

@@ -1,4 +1,6 @@
-export const SCORING_VERSION = "1.0.0";
+import type { Brief } from "@/lib/briefs/schema";
+
+export const SCORING_VERSION = "1.1.0";
 
 export const WEIGHTS = {
   technology: 25,
@@ -19,6 +21,12 @@ export type Maturity = "idea" | "prototype" | "functional_mvp" | "tested" | "dep
 export type Availability = "available" | "limited" | "unavailable" | "unknown";
 export type IntendedUse = "experiment" | "pilot" | "production" | "unknown";
 export type MatchClass = "strong" | "potential" | "weak" | "needs_more_info" | "critical_gap";
+
+export type RelevanceAssessment = {
+  eligible: boolean;
+  evidence: string[];
+  reason: string | null;
+};
 
 export interface BriefInput {
   domain: string | null;
@@ -66,9 +74,41 @@ export interface MatchResult {
   completeness: number;
   nextSteps: string[];
   scoringVersion: string;
+  relevance: RelevanceAssessment;
 }
 
-const STOP_WORDS = new Set(["and", "the", "for", "with", "from", "into"]);
+const GENERIC_RELEVANCE_WORDS = new Set([
+  "a", "an", "the", "and", "or", "for", "with", "from", "into", "to", "of", "in", "on",
+  "app", "application", "software", "system", "platform", "project", "solution", "tool", "tools",
+  "web", "online", "business", "client", "customer", "employee", "employees", "user", "users",
+  "data", "record", "records", "management", "manage", "tracking", "track", "tracker", "based",
+  "using", "built", "create", "creating", "support", "supports", "feature", "features", "simple",
+  "reminder", "reminders", "report", "reports", "list", "lists",
+]);
+const RELEVANCE_ALIASES: Record<string, string> = {
+  task: "task_management",
+  tasks: "task_management",
+  todo: "task_management",
+  todos: "task_management",
+  todolist: "task_management",
+  productivity: "task_management",
+  worklist: "task_management",
+  expense: "financial_operations",
+  expenses: "financial_operations",
+  expenditure: "financial_operations",
+  spending: "financial_operations",
+  transaction: "financial_operations",
+  transactions: "financial_operations",
+  reimbursement: "financial_operations",
+  reimbursements: "financial_operations",
+  invoice: "financial_operations",
+  invoices: "financial_operations",
+  budget: "financial_operations",
+  budgets: "financial_operations",
+  finance: "financial_operations",
+  financial: "financial_operations",
+  accounting: "financial_operations",
+};
 const MATURITY_RANK: Record<Maturity, number> = {
   idea: 0,
   prototype: 1,
@@ -112,8 +152,68 @@ const norm = (s: string) => s.trim().toLowerCase();
 const normTech = (s: string) => normalizeTech(s);
 const uniqTech = (xs: string[]) => Array.from(new Set(xs.map(normTech).filter(Boolean)));
 const uniq = (xs: string[]) => Array.from(new Set(xs.map(norm).filter(Boolean)));
-const tokens = (s: string) =>
-  uniq(s.split(/[^a-zA-Z0-9]+/).filter((t) => t.length > 2 && !STOP_WORDS.has(t.toLowerCase())));
+
+export function briefInputFromBrief(brief: Brief): BriefInput {
+  return {
+    domain: brief.domain,
+    keywords: uniq([
+      ...brief.keywords,
+      brief.title,
+      brief.problemSummary,
+      ...brief.businessGoals,
+      ...brief.functionalRequirements,
+      ...brief.successCriteria,
+      ...brief.acceptanceCriteria,
+    ]),
+    requiredTechnologies: brief.requiredTechnologies,
+    preferredTechnologies: brief.preferredTechnologies,
+    deadline: brief.deadline,
+    intendedUse: brief.intendedUse,
+  };
+}
+function relevanceConcepts(values: string[]): Set<string> {
+  const text = values.join(" ").toLowerCase().replace(/\bto[\s-]+do\b/g, "todo");
+  return new Set(
+    text.split(/[^a-z0-9]+/)
+      .filter((token) => token.length > 2 && !GENERIC_RELEVANCE_WORDS.has(token))
+      .map((token) => {
+        const singular = token.endsWith("ies")
+          ? `${token.slice(0, -3)}y`
+          : token.endsWith("s") && !token.endsWith("ss") ? token.slice(0, -1) : token;
+        return RELEVANCE_ALIASES[token] ?? RELEVANCE_ALIASES[singular] ?? singular;
+      }),
+  );
+}
+
+/** A technology stack can support a match, but cannot establish problem relevance. */
+export function assessProjectRelevance(
+  brief: BriefInput,
+  project: Pick<CandidateProject, "title" | "summary" | "domain" | "capabilities">,
+): RelevanceAssessment {
+  const briefDomainConcepts = relevanceConcepts([brief.domain ?? ""]);
+  const briefProblemConcepts = relevanceConcepts(brief.keywords);
+  const projectDomainConcepts = relevanceConcepts([project.domain ?? ""]);
+  const projectCapabilityConcepts = relevanceConcepts([
+    project.title,
+    project.summary,
+    ...project.capabilities,
+  ]);
+  const domainHits = Array.from(briefDomainConcepts).filter((concept) => projectDomainConcepts.has(concept));
+  const capabilityHits = Array.from(briefProblemConcepts).filter((concept) => projectCapabilityConcepts.has(concept));
+  const evidence = [
+    ...(domainHits.length ? [`Project domain supports the brief domain (${domainHits.join(", ")}).`] : []),
+    ...(capabilityHits.length ? [`Project title, description, or capabilities support the brief problem (${capabilityHits.join(", ")}).`] : []),
+  ];
+  const eligible = domainHits.length > 0 || capabilityHits.length > 0;
+
+  return {
+    eligible,
+    evidence,
+    reason: eligible
+      ? null
+      : "The available project domain, title, description, and capabilities do not support the brief's domain or problem keywords; technology overlap alone is insufficient.",
+  };
+}
 
 function unknownCriterion(key: CriterionKey, reason: string): CriterionResult {
   return { key, score: UNKNOWN_SCORE, weight: WEIGHTS[key], known: false, evidence: [], missing: [reason], critical: [] };
@@ -166,43 +266,38 @@ function scoreTechnology(brief: BriefInput, p: CandidateProject): CriterionResul
 
 function scoreDomain(brief: BriefInput, p: CandidateProject): CriterionResult {
   const keywords = uniq(brief.keywords);
-  const briefTokens = brief.domain ? tokens(brief.domain) : [];
-  if (briefTokens.length === 0 && keywords.length === 0) {
+  const briefDomainConcepts = relevanceConcepts([brief.domain ?? ""]);
+  const briefProblemConcepts = relevanceConcepts(keywords);
+  if (briefDomainConcepts.size === 0 && briefProblemConcepts.size === 0) {
     return unknownCriterion("domain", "The approved brief has no domain or problem keywords.");
   }
-  if (!p.domain && p.capabilities.length === 0) {
-    return unknownCriterion("domain", "The project lists no domain or capabilities.");
-  }
-
-  const projectTokens = p.domain ? tokens(p.domain) : [];
-  const overlap =
-    briefTokens.length && projectTokens.length
-      ? briefTokens.filter((t) => projectTokens.includes(t)).length /
-        Math.min(briefTokens.length, projectTokens.length)
-      : 0;
-
-  const text = norm([p.title, p.summary, ...p.capabilities].join(" "));
-  const hits = keywords.filter((k) => text.includes(k));
-  const keywordCoverage = keywords.length ? hits.length / keywords.length : 0;
+  const projectDomainConcepts = relevanceConcepts([p.domain ?? ""]);
+  const projectCapabilityConcepts = relevanceConcepts([p.title, p.summary, ...p.capabilities]);
+  const domainHits = Array.from(briefDomainConcepts).filter((concept) => projectDomainConcepts.has(concept));
+  const capabilityHits = Array.from(briefProblemConcepts).filter((concept) => projectCapabilityConcepts.has(concept));
+  const domainOverlap = briefDomainConcepts.size && projectDomainConcepts.size
+    ? domainHits.length / Math.min(briefDomainConcepts.size, projectDomainConcepts.size)
+    : 0;
+  const keywordCoverage = briefProblemConcepts.size ? capabilityHits.length / briefProblemConcepts.size : 0;
 
   let ratio: number;
-  if (briefTokens.length && keywords.length) ratio = 0.6 * overlap + 0.4 * keywordCoverage;
-  else if (briefTokens.length) ratio = overlap;
+  if (briefDomainConcepts.size && briefProblemConcepts.size) ratio = 0.6 * domainOverlap + 0.4 * keywordCoverage;
+  else if (briefDomainConcepts.size) ratio = domainOverlap;
   else ratio = keywordCoverage;
 
   let score = Math.round(ratio * 100);
   const missing: string[] = [];
   // A shared generic domain label alone is not strong evidence.
-  if (keywords.length > 0 && hits.length === 0) {
+  if (briefProblemConcepts.size > 0 && capabilityHits.length === 0) {
     score = Math.min(score, 60);
     missing.push("No project capability matches the client's problem keywords.");
   }
 
   const evidence: string[] = [];
-  if (briefTokens.length) {
-    evidence.push(overlap > 0 ? `Domain relates to "${brief.domain}".` : `Domain differs from "${brief.domain}".`);
+  if (briefDomainConcepts.size) {
+    evidence.push(domainHits.length > 0 ? `Project domain supports "${brief.domain}".` : `Domain differs from "${brief.domain}".`);
   }
-  if (keywords.length) evidence.push(`Matches ${hits.length} of ${keywords.length} problem keywords.`);
+  if (briefProblemConcepts.size) evidence.push(`Matches ${capabilityHits.length} of ${briefProblemConcepts.size} distinct problem concepts.`);
 
   return { key: "domain", score, weight: WEIGHTS.domain, known: true, evidence, missing, critical: [] };
 }
@@ -305,6 +400,7 @@ export function scoreProject(brief: BriefInput, p: CandidateProject): MatchResul
   const completeness = criteria.filter((c) => c.known).reduce((sum, c) => sum + c.weight, 0) / 100;
 
   const criticalFlags = criteria.flatMap((c) => c.critical);
+  const relevance = assessProjectRelevance(brief, p);
   const unknowns = criteria.filter((c) => !c.known).flatMap((c) => c.missing);
   const gaps = criteria.filter((c) => c.known).flatMap((c) => c.missing);
   const strengths = criteria.filter((c) => c.known && c.score >= 75).flatMap((c) => c.evidence);
@@ -334,6 +430,7 @@ export function scoreProject(brief: BriefInput, p: CandidateProject): MatchResul
     completeness,
     nextSteps,
     scoringVersion: SCORING_VERSION,
+    relevance,
   };
 }
 

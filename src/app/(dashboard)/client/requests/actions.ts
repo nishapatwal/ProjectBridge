@@ -281,9 +281,11 @@ export async function saveBriefAction(formData: FormData) {
     if (result.error) {
       notice = "Brief approved, but matching could not run. Please try again.";
     } else if (result.count === 0) {
-      notice = "Brief approved. No student projects are available to match yet.";
+      notice = result.excludedCount > 0
+        ? `Brief approved. Matching completed, but Gemini did not validate relevant, evidence-backed projects among ${result.excludedCount} active projects.`
+        : "Brief approved. Matching completed, but no active real student projects were available.";
     } else {
-            notice = `Brief approved. ${result.count} projects were evaluated. Open the request to see your matches.`;
+      notice = `Brief approved. ${result.count} projects passed Gemini relevance and evidence validation. Open the request to see results after mentor review.${result.excludedCount > 0 ? ` ${result.excludedCount} active projects were not validated as relevant.` : ""}`;
     }
   }
 

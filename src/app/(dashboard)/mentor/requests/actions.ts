@@ -7,8 +7,10 @@ import { requireRole } from "@/lib/auth";
 import { briefSchema } from "@/lib/briefs/schema";
 import { isLatestBriefApprovedByClient } from "@/lib/briefs/approval";
 import { runMatching } from "@/lib/matching/run";
-import { selectEligibleStudentProjects } from "@/lib/matching/pipeline";
-import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches, validateEligibleRecommendations } from "@/lib/mentor/analysis";
+import { briefInputFromBrief } from "@/lib/matching/engine";
+import { validateSingleRelevanceAssessment } from "@/lib/mentor/matching-relevance";
+import { canDecideMatch, selectEligibleStudentProjects } from "@/lib/matching/pipeline";
+import { analyzeClientRequest, discoverOpenSourceRepositories, explainProjectMatches, matchExplanationSchema, validateEligibleRecommendations } from "@/lib/mentor/analysis";
 import { getGitHubEvidence } from "@/lib/github";
 import { requestDecisionSchema } from "@/lib/mentor/review-schema";
 
@@ -23,7 +25,7 @@ function fail(path: string, message: string): never {
 async function loadAssignedRequest({ supabase, user }: MentorSession, requestId: string, path: string) {
   const { data: request } = await supabase
     .from("client_requests")
-    .select("id, status, assigned_mentor_id, created_by")
+    .select("id, status, assigned_mentor_id, created_by, matching_brief_id, matching_completed_at")
     .eq("id", requestId)
     .maybeSingle();
   if (!request || request.assigned_mentor_id !== user.id) {
@@ -121,10 +123,18 @@ export async function runMatchingAction(formData: FormData) {
 
   const result = await runMatching(id.data, briefRow.id, brief.data);
   if (result.error) fail(path, result.error);
-  if (result.count === 0) fail(path, "No active real student submissions are available to match. Sample projects are excluded.");
+  if (result.count === 0) {
+    revalidatePath(path);
+    redirect(`${path}?notice=${encodeURIComponent(result.excludedCount > 0
+      ? `Matching completed. Gemini did not validate relevant, evidence-backed projects among ${result.excludedCount} active real projects for this brief.`
+      : "Matching completed. No active real student submissions were available; sample projects are excluded.")}`);
+  }
 
   revalidatePath(path);
-  redirect(`${path}?notice=${encodeURIComponent("Matching re-run. Earlier decisions were reset.")}`);
+  const exclusionNote = result.excludedCount > 0
+    ? ` Gemini did not validate relevance and evidence for ${result.excludedCount} active project${result.excludedCount === 1 ? "" : "s"}.`
+    : "";
+  redirect(`${path}?notice=${encodeURIComponent(`Matching re-run with ${result.count} relevant candidate${result.count === 1 ? "" : "s"}. Earlier decisions were reset.${exclusionNote}`)}`);
 }
 
 export async function analyzeRequestAction(formData: FormData) {
@@ -179,7 +189,23 @@ export async function analyzeMatchesAction(formData: FormData) {
   const id = idSchema.safeParse(formData.get("requestId"));
   if (!id.success) redirect("/mentor/requests");
   const path = `/mentor/requests/${id.data}`;
-  await loadAssignedRequest(session, id.data, path);
+  const assignedRequest = await loadAssignedRequest(session, id.data, path);
+
+  const { data: briefRow } = await session.supabase
+    .from("project_briefs")
+    .select("id, version, content, approval_status, approved_by, approved_at")
+    .eq("client_request_id", id.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const brief = briefRow ? briefSchema.safeParse(briefRow.content) : null;
+  if (!briefRow || !brief?.success || !isLatestBriefApprovedByClient([briefRow], assignedRequest.created_by)) {
+    fail(path, "Gemini explanations require a valid latest client-approved brief.");
+  }
+  if (assignedRequest.matching_brief_id !== briefRow.id || !assignedRequest.matching_completed_at) {
+    fail(path, "Deterministic matching must complete for the latest brief before Gemini can explain its results.");
+  }
+  const briefInput = briefInputFromBrief(brief.data);
 
   const { data: request } = await session.supabase
     .from("client_requests")
@@ -188,8 +214,9 @@ export async function analyzeMatchesAction(formData: FormData) {
     .maybeSingle();
   const { data: matches } = await session.supabase
     .from("match_results")
-    .select("student_project_id, score, classification, strengths, gaps, unknowns, critical_flags, completeness")
+    .select("student_project_id, score, classification, strengths, gaps, unknowns, critical_flags, completeness, criterion_scores")
     .eq("client_request_id", id.data)
+    .eq("brief_id", briefRow.id)
     .neq("classification", "critical_gap")
     .order("score", { ascending: false });
   if (!request) fail(path, "Could not load this client request.");
@@ -202,16 +229,30 @@ export async function analyzeMatchesAction(formData: FormData) {
     .in("id", projectIds);
   const projectRows = projects ?? [];
   projectRows.sort((a, b) => projectIds.indexOf(a.id) - projectIds.indexOf(b.id));
-  const realProjectRows = selectEligibleStudentProjects(projectRows);
+  const matchByProjectId = new Map((matches ?? []).map((match) => [match.student_project_id, match]));
+  const realProjectRows = selectEligibleStudentProjects(projectRows).filter((project) => {
+    const storedScores = matchByProjectId.get(project.id)?.criterion_scores as { aiRelevance?: unknown } | undefined;
+    return validateSingleRelevanceAssessment(storedScores?.aiRelevance, {
+      id: project.id,
+      title: project.title,
+      summary: project.summary,
+      domain: project.domain,
+      capabilities: project.capabilities ?? [],
+      technologies: project.technologies ?? [],
+    })?.is_relevant === true;
+  });
+  const recommendableProjectIds = new Set(realProjectRows.map((project) => project.id));
+  const recommendableMatches = (matches ?? []).filter((match) => recommendableProjectIds.has(match.student_project_id));
+  if (!recommendableMatches.length) fail(path, "There are no relevant current-brief projects to explain. Run deterministic matching or review its evidence exclusions first.");
   if (!realProjectRows.length) fail(path, "No real student projects are currently eligible for AI recommendations.");
   const ownerIds = Array.from(new Set(realProjectRows.flatMap((project) => project.owner_id ? [project.owner_id] : [])));
   const { data: studentProfiles } = ownerIds.length
     ? await session.supabase.from("student_profiles").select("profile_id, skills").in("profile_id", ownerIds)
     : { data: [] };
   const skillsByOwner = new Map((studentProfiles ?? []).map((profile) => [profile.profile_id, profile.skills ?? []]));
-  const projectData = await Promise.all(realProjectRows.slice(0, 5).map(async (project) => {
+  const projectData = await Promise.all(realProjectRows.map(async (project) => {
     const repository = project.github_url ? await getGitHubEvidence(project.github_url) : null;
-    const match = matches.find((candidate) => candidate.student_project_id === project.id);
+    const match = recommendableMatches.find((candidate) => candidate.student_project_id === project.id);
     return {
       studentProjectId: project.id,
       listedSkills: project.owner_id ? skillsByOwner.get(project.owner_id) ?? [] : [],
@@ -230,25 +271,30 @@ export async function analyzeMatchesAction(formData: FormData) {
     };
   }));
 
-  const result = await explainProjectMatches({
-    request: { title: request.title, problem: request.raw_problem_description, intake: request.intake },
-    projects: projectData,
-  });
-  if (!result.ok) fail(path, result.error);
+  const explanations: z.infer<typeof matchExplanationSchema>["explanations"] = [];
+  const explanationBatchSize = 8;
+  for (let start = 0; start < projectData.length; start += explanationBatchSize) {
+    const batch = projectData.slice(start, start + explanationBatchSize);
+    const result = await explainProjectMatches({
+      request: { title: request.title, problem: request.raw_problem_description, intake: request.intake },
+      projects: batch,
+    });
+    if (!result.ok) fail(path, result.error);
 
-  const validatedRecommendations = validateEligibleRecommendations(
-    result.data.explanations,
-    projectData.map((project) => project.studentProjectId),
-  );
-  if (!validatedRecommendations.ok) {
-    fail(path, "Gemini could not evaluate every eligible project. Try again later.");
+    const validatedRecommendations = validateEligibleRecommendations(
+      result.data.explanations,
+      batch.map((project) => project.studentProjectId),
+    );
+    if (!validatedRecommendations.ok) {
+      fail(path, "Gemini could not evaluate every eligible project. Try again later.");
+    }
+    explanations.push(...validatedRecommendations.data);
   }
-  const explanations = validatedRecommendations.data;
   const { error } = await session.supabase.from("mentor_request_reviews").insert({
     client_request_id: id.data,
     mentor_id: session.user.id,
     event_type: "analysis",
-    payload: { kind: "match_explanations", explanations },
+    payload: { kind: "match_explanations", briefId: briefRow.id, explanations },
   });
   if (error) fail(path, "The explanation completed, but it could not be saved to review history.");
 
@@ -315,21 +361,54 @@ export async function decideMatchAction(formData: FormData) {
   const { supabase, user } = session;
   const { data: match } = await supabase
     .from("match_results")
-    .select("id, classification, student_project_id")
+    .select("id, brief_id, classification, student_project_id, criterion_scores")
     .eq("id", matchId.data)
     .eq("client_request_id", requestId.data)
     .maybeSingle();
   if (!match) fail(path, "Match not found.");
+  const { data: latestBrief } = await supabase
+    .from("project_briefs")
+    .select("id, version, content, approval_status, approved_by, approved_at")
+    .eq("client_request_id", requestId.data)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const parsedBrief = latestBrief ? briefSchema.safeParse(latestBrief.content) : null;
+  const latestBriefApproved = Boolean(
+    latestBrief && isLatestBriefApprovedByClient([latestBrief], request.created_by),
+  );
+  if (!latestBrief || !parsedBrief?.success || match.brief_id !== latestBrief.id || !latestBriefApproved) {
+    fail(path, "This result is not for the latest valid client-approved brief. Re-run matching before making a decision.");
+  }
+  if (request.matching_brief_id !== latestBrief.id || !request.matching_completed_at) {
+    fail(path, "Matching has not completed for the latest brief. Re-run matching before making a decision.");
+  }
   const { data: project } = await supabase
     .from("student_projects")
-    .select("id, is_demo, archived_at")
+    .select("id, title, summary, domain, capabilities, technologies, is_demo, archived_at")
     .eq("id", match.student_project_id)
     .maybeSingle();
-  if (!project || selectEligibleStudentProjects([project]).length === 0) {
-    fail(path, "Only active real student projects can receive mentor decisions.");
-  }
-  if (decision === "approved" && match.classification === "critical_gap") {
-    fail(path, "A match with a critical gap cannot be approved.");
+  const storedCriterionScores = match.criterion_scores as { aiRelevance?: unknown } | null;
+  const aiAssessment = project
+    ? validateSingleRelevanceAssessment(storedCriterionScores?.aiRelevance, {
+      id: project.id,
+      title: project.title,
+      summary: project.summary,
+      domain: project.domain,
+      capabilities: project.capabilities ?? [],
+      technologies: project.technologies ?? [],
+    })
+    : null;
+  if (!project || !canDecideMatch({
+    matchBriefId: match.brief_id,
+    latestBriefId: latestBrief.id,
+    latestBriefApproved,
+    aiAssessmentRelevant: aiAssessment?.is_relevant === true,
+    decision,
+    classification: match.classification,
+    project,
+  })) {
+    fail(path, "Only a current, approved-brief result for an active real and relevant project can receive a mentor decision. Critical-gap matches cannot be approved.");
   }
 
   const { data: updated, error } = await supabase
@@ -339,16 +418,37 @@ export async function decideMatchAction(formData: FormData) {
     .select("id");
   if (error || !updated || updated.length === 0) fail(path, "Could not save your decision.");
 
-  const { count } = await supabase
+  const { data: approvedRows } = await supabase
     .from("match_results")
-    .select("id", { count: "exact", head: true })
+    .select("student_project_id, criterion_scores")
     .eq("client_request_id", requestId.data)
+    .eq("brief_id", latestBrief.id)
     .eq("mentor_status", "approved");
 
-  await supabase
+  const approvedProjectIds = (approvedRows ?? []).map((row) => row.student_project_id);
+  const { data: approvedProjects } = approvedProjectIds.length
+    ? await supabase.from("student_projects")
+      .select("id, title, summary, domain, capabilities, technologies, is_demo, archived_at")
+      .in("id", approvedProjectIds)
+    : { data: [] };
+  const approvedAssessmentByProject = new Map((approvedRows ?? []).map((row) => [row.student_project_id, row.criterion_scores]));
+  const eligibleApprovedCount = selectEligibleStudentProjects(approvedProjects ?? []).filter((approvedProject) => {
+    const storedScores = approvedAssessmentByProject.get(approvedProject.id) as { aiRelevance?: unknown } | undefined;
+    return validateSingleRelevanceAssessment(storedScores?.aiRelevance, {
+      id: approvedProject.id,
+      title: approvedProject.title,
+      summary: approvedProject.summary,
+      domain: approvedProject.domain,
+      capabilities: approvedProject.capabilities ?? [],
+      technologies: approvedProject.technologies ?? [],
+    })?.is_relevant === true;
+  }).length;
+
+  const { error: requestStatusError } = await supabase
     .from("client_requests")
-    .update({ status: (count ?? 0) > 0 ? "matched" : "brief_approved", updated_at: new Date().toISOString() })
+    .update({ status: eligibleApprovedCount > 0 ? "matched" : "brief_approved", updated_at: new Date().toISOString() })
     .eq("id", requestId.data);
+  if (requestStatusError) fail(path, "The match decision was saved, but the request status could not be updated. Reload the request or contact support.");
 
   revalidatePath(path);
   revalidatePath("/mentor/requests");
